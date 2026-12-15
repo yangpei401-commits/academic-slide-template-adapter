@@ -1,0 +1,1 @@
+# academic-slide-template-adapter
