@@ -187,6 +187,86 @@ def _norm_num(tok: str):
     return t
 
 
+def _xml_ph_info(shape):
+    """(idx, type, element) for sp/pic/graphicFrame XML placeholders; None otherwise."""
+    try:
+        el = shape._element
+        for tag in ("p:nvSpPr", "p:nvPicPr", "p:nvGraphicFramePr"):
+            nv = el.find(qn(tag))
+            if nv is None:
+                continue
+            nvPr = nv.find(qn("p:nvPr"))
+            ph = nvPr.find(qn("p:ph")) if nvPr is not None else None
+            if ph is not None:
+                raw_idx = ph.get("idx", "0")
+                idx = int(raw_idx) if str(raw_idx).isdigit() else raw_idx
+                return idx, ph.get("type", "obj"), ph
+    except Exception:
+        pass
+    return None
+
+
+def _xfrm_of(el):
+    try:
+        spPr = el.find(qn("p:spPr"))
+        x = spPr.find(qn("a:xfrm")) if spPr is not None else None
+        if x is None:
+            x = el.find(qn("p:xfrm"))
+        return x
+    except Exception:
+        return None
+
+
+def _quote_norm(s: str) -> str:
+    import unicodedata
+    t = unicodedata.normalize("NFKC", str(s or "")).lower()
+    t = re.sub(r"[\s\u00a0\u200b\u3000]+", "", t)
+    t = re.sub(r"[\"'“”‘’`´\-–—_,.;:!?()\[\]{}<>/\\|、。，；：！？（）【】《》「」『』…·]", "", t)
+    return t
+
+
+def _parse_source_pages(src_text: str):
+    """Return {page_no: raw_text} from '<!-- page: N -->' markers."""
+    out = {}
+    if not src_text:
+        return out
+    parts = re.split(r"<!--\s*page:\s*(\d+)\s*-->", src_text)
+    # parts = [pre, num, text, num, text, ...]
+    for i in range(1, len(parts) - 1, 2):
+        try:
+            pno = int(parts[i])
+        except Exception:
+            continue
+        out[pno] = parts[i + 1] if i + 1 < len(parts) else ""
+    return out
+
+
+def _shape_bbox(shape):
+    try:
+        l, t, w, h = shape.left, shape.top, shape.width, shape.height
+        if None in (l, t, w, h) or w <= 0 or h <= 0:
+            return None
+        return (float(l), float(t), float(w), float(h))
+    except Exception:
+        return None
+
+
+def _overlap_ratio(a, b):
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    ix = max(0.0, min(ax + aw, bx + bw) - max(ax, bx))
+    iy = max(0.0, min(ay + ah, by + bh) - max(ay, by))
+    inter = ix * iy
+    if inter <= 0:
+        return 0.0, 0.0
+    min_area = max(1.0, min(aw * ah, bw * bh))
+    return inter / min_area, inter / (aw * ah + bw * bh - inter)
+
+
+def _caption_text_check(txt: str) -> bool:
+    return bool(CAPTION_LEAD_RE.match(" ".join((txt or "").split()[:4])))
+
+
 def _extract_slide_text(slide, plan_slide):
     texts = []
     for sh in slide.shapes:
@@ -238,7 +318,9 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
     title_sizes = []
     footer_texts = {}
     slide_numbers_present = 0
-    totals = {"slides_with_placeholder_shapes": 0, "placeholder_shapes": 0, "pictures": 0, "tables": 0, "charts": 0}
+    all_slide_text = []
+    totals = {"slides_with_placeholder_shapes": 0, "placeholder_shapes": 0, "pictures": 0, "tables": 0, "charts": 0,
+              "table_placeholders": 0, "chart_placeholders": 0}
 
     def add(rep, level, code, msg, **extra):
         rep["issues"].append({"level": level, "code": code, "message": msg, **extra})
@@ -270,11 +352,18 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
         for d in manifest.get("documents", []):
             manifest_pages = max(manifest_pages, int(d.get("pages") or 0))
         src_norm = re.sub(r"\s+", "", src_text).lower()
+        src_q = _quote_norm(src_text)
         src_nums = set(_norm_num(x) for x in NUM_RE.findall(src_text))
+        src_pages_raw = _parse_source_pages(src_text)
+        src_pages_q = {p: _quote_norm(t) for p, t in src_pages_raw.items()}
+        src_pages_nums = {p: set(_norm_num(x) for x in NUM_RE.findall(t)) for p, t in src_pages_raw.items()}
+        src_pages_norm = {p: re.sub(r"\s+", "", t).lower() for p, t in src_pages_raw.items()}
     else:
         manifest_pages = 0
         src_norm = ""
+        src_q = ""
         src_nums = set()
+        src_pages_raw, src_pages_q, src_pages_nums, src_pages_norm = {}, {}, {}, {}
     caps = []
     if manifest:
         caps = (manifest.get("figures") or []) + (manifest.get("tables") or [])
@@ -300,14 +389,19 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
                 add(rep, "warn", "layout_name_not_in_template", f"Layout name {layout.name!r} not found in template")
         cSld_layout = layout._element
         layout_ph = {}
-        for sp in cSld_layout.findall(f".//{{{NS_P}}}sp"):
-            ph = sp.find(f"./{{{NS_P}}}nvSpPr/{{{NS_P}}}nvPr/{{{NS_P}}}ph")
+        for sp in cSld_layout.iter():
+            if sp.tag not in (f"{{{NS_P}}}sp", f"{{{NS_P}}}pic", f"{{{NS_P}}}graphicFrame"):
+                continue
+            ph = sp.find(f".//{{{NS_P}}}ph")
             if ph is not None:
                 idx = int(ph.get("idx", "0")) if str(ph.get("idx", "0")).isdigit() else ph.get("idx")
                 layout_ph[(idx, ph.get("type", "obj"))] = sp
                 layout_ph[("idx", idx)] = sp
         ph_linked = 0
         title_geom = None
+        boxes = []            # all substantive shape boxes for overlap checks
+        exhibit_boxes = []    # pictures / tables / charts
+        caption_boxes = []    # caption text shapes
         # collect picture info for cross-checking placeholders
         slide_picture_count = 0
         for shape in slide.shapes:
@@ -319,34 +413,32 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
                     slide_numbers_present += 1
             except Exception:
                 pass
-            # --- placeholder linkage & inheritance ---
-            if shape.is_placeholder:
+            # --- placeholder linkage & inheritance (sp/pic/graphicFrame) ---
+            ph_xml = _xml_ph_info(shape)
+            is_ph_shape = bool(shape.is_placeholder or ph_xml)
+            if is_ph_shape:
                 totals["placeholder_shapes"] += 1
                 ph_linked += 1
-                idx = shape.placeholder_format.idx
                 sp_el = shape._element
-                ph_el = sp_el.find(f"./{{{NS_P}}}nvSpPr/{{{NS_P}}}nvPr/{{{NS_P}}}ph")
-                if ph_el is None:
-                    ph_el = sp_el.find(f"./{{{NS_P}}}nvPicPr/{{{NS_P}}}nvPr/{{{NS_P}}}ph")
-                ph_type_xml = ph_el.get("type", "obj") if ph_el is not None else "obj"
+                if ph_xml:
+                    idx, ph_type_xml, ph_el = ph_xml
+                else:
+                    idx = shape.placeholder_format.idx
+                    ph_el = sp_el.find(f"./{{{NS_P}}}nvSpPr/{{{NS_P}}}nvPr/{{{NS_P}}}ph")
+                    if ph_el is None:
+                        ph_el = sp_el.find(f"./{{{NS_P}}}nvPicPr/{{{NS_P}}}nvPr/{{{NS_P}}}ph")
+                    ph_type_xml = ph_el.get("type", "obj") if ph_el is not None else "obj"
                 if (idx, ph_type_xml) not in layout_ph and ("idx", idx) not in layout_ph:
                     add(rep, "warn", "placeholder_idx_not_in_layout",
                         f"Placeholder idx={idx} type={ph_type_xml} not found on layout {layout.name!r}")
-                # explicit xfrm drift (works for p:sp and p:pic placeholders)
-                xfrm = None
-                try:
-                    spPr = sp_el.find(qn("p:spPr"))
-                    if spPr is not None:
-                        xfrm = spPr.find(qn("a:xfrm"))
-                except Exception:
-                    xfrm = None
+                # explicit xfrm drift (works for p:sp, p:pic and p:graphicFrame placeholders)
+                xfrm = _xfrm_of(sp_el)
                 if xfrm is not None:
                     lsp = layout_ph.get((idx, ph_type_xml))
                     if lsp is None:
                         lsp = layout_ph.get(("idx", idx))
                     if lsp is not None:
-                        lx = lsp.find(qn("p:spPr"))
-                        lx = lx.find(qn("a:xfrm")) if lx is not None else None
+                        lx = _xfrm_of(lsp)
                         if lx is not None:
                             try:
                                 lo = lx.find(qn("a:off")); le = lx.find(qn("a:ext"))
@@ -427,11 +519,25 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
                         title_geom = (round(shape.left / EMU_IN, 3), round(shape.top / EMU_IN, 3), round(shape.width / EMU_IN, 3))
                     except Exception:
                         pass
+                    try:
+                        avail_w_t = emu_to_pt(shape.width) - ins["l"] - ins["r"]
+                        tlines = len(textfit.wrap_text(full_text, avail_w_t, max_sz, None, None))
+                        if tlines >= 2:
+                            add(rep, "warn", "title_wraps", f"Title wraps to {tlines} lines in {shape.name!r} at {max_sz:.1f}pt",
+                                lines=tlines)
+                    except Exception:
+                        pass
                     if max_sz < 20:
                         add(rep, "fail", "title_too_small", f"Title font {max_sz:.1f}pt < 20pt on {shape.name!r}")
                 is_caption = bool(re.match(
                     r"^\s*(Extended\s+Data\s+Fig(?:ure)?\.?|Supplementary\s+Fig(?:ure)?\.?|Figure|Fig\.?|Table|Tab\.?|图|表)\b",
                     full_text.strip(), re.IGNORECASE))
+                bb = _shape_bbox(shape)
+                if bb:
+                    boxes.append({"kind": "title" if is_title else ("caption" if is_caption else "text"),
+                                  "name": shape.name, "bbox": bb})
+                    if is_caption:
+                        caption_boxes.append({"name": shape.name, "bbox": bb, "placeholder": bool(is_ph_shape)})
                 if not is_title:
                     if is_caption:
                         if max_sz < 9:
@@ -501,6 +607,10 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
                     rep["pictures"].append(pinfo)
                     slide_picture_count += 1
                     totals["pictures"] += 1
+                    bb = _shape_bbox(shape)
+                    if bb:
+                        boxes.append({"kind": "picture", "name": shape.name, "bbox": bb})
+                        exhibit_boxes.append({"kind": "picture", "name": shape.name, "bbox": bb})
                     if distortion > 0.015:
                         add(rep, "fail", "image_distorted", f"Picture {shape.name!r} aspect distortion {distortion*100:.2f}% > 1.5%", **pinfo)
                     if not vector:
@@ -513,6 +623,12 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
             # --- tables ---
             if getattr(shape, "has_table", False) and shape.has_table:
                 totals["tables"] += 1
+                if is_ph_shape:
+                    totals["table_placeholders"] += 1
+                bb = _shape_bbox(shape)
+                if bb:
+                    boxes.append({"kind": "table", "name": shape.name, "bbox": bb})
+                    exhibit_boxes.append({"kind": "table", "name": shape.name, "bbox": bb})
                 tbl = shape.table
                 avail_h_pt = (sh_in - shape.top / EMU_IN - 0.35) * 72.0
                 req_h = 0.0
@@ -532,7 +648,8 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
                         row_h = max(row_h, len(lines) * textfit.line_height_pt(fs) * 1.08 + 10)
                     req_h += row_h
                 rep["metrics"]["table"] = {"rows": len(tbl.rows), "cols": len(tbl.columns), "min_font_pt": min_font,
-                                           "estimated_height_pt": round(req_h, 1), "available_height_pt": round(avail_h_pt, 1)}
+                                           "estimated_height_pt": round(req_h, 1), "available_height_pt": round(avail_h_pt, 1),
+                                           "placeholder_linked": bool(is_ph_shape)}
                 if req_h > avail_h_pt * 1.05:
                     add(rep, "fail", "table_overflow", f"Table estimated height {req_h:.0f}pt exceeds available {avail_h_pt:.0f}pt")
                 if min_font < 10:
@@ -540,9 +657,60 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
             # --- charts ---
             if getattr(shape, "has_chart", False) and shape.has_chart:
                 totals["charts"] += 1
+                if is_ph_shape:
+                    totals["chart_placeholders"] += 1
+                bb = _shape_bbox(shape)
+                if bb:
+                    boxes.append({"kind": "chart", "name": shape.name, "bbox": bb})
+                    exhibit_boxes.append({"kind": "chart", "name": shape.name, "bbox": bb})
         if ph_linked:
             totals["slides_with_placeholder_shapes"] += 1
         rep["placeholder_linked_shapes"] = ph_linked
+
+        # --- overlaps between substantive shapes (partial overlaps only; text-on-panel containment is fine) ---
+        overlaps = []
+        min_dim = 0.16 * EMU_IN
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                a, b = boxes[i], boxes[j]
+                if min(a["bbox"][2], a["bbox"][3], b["bbox"][2], b["bbox"][3]) < min_dim:
+                    continue
+                ratio_min, ratio_union = _overlap_ratio(a["bbox"], b["bbox"])
+                if ratio_min < 0.12 or ratio_min > 0.92:
+                    continue
+                overlaps.append({"a": a["kind"], "a_name": a["name"], "b": b["kind"], "b_name": b["name"],
+                                 "overlap_pct": round(ratio_min * 100, 1), "iou_pct": round(ratio_union * 100, 1)})
+        if overlaps:
+            rep["metrics"]["overlaps"] = overlaps
+            for ov in overlaps[:8]:
+                add(rep, "warn", "shape_overlap",
+                    f"{ov['a']} {ov['a_name']!r} overlaps {ov['b']} {ov['b_name']!r} by {ov['overlap_pct']}% of the smaller shape",
+                    overlap_pct=ov["overlap_pct"])
+        # --- caption proximity to its exhibit ---
+        if caption_boxes and exhibit_boxes:
+            for cb in caption_boxes:
+                cx, cy, cw, ch = cb["bbox"]
+                best = None
+                for eb in exhibit_boxes:
+                    ex, ey, ew, eh = eb["bbox"]
+                    h_overlap = max(0.0, min(cx + cw, ex + ew) - max(cx, ex))
+                    below_gap = (cy - (ey + eh)) / EMU_IN
+                    above_gap = (ey - (cy + ch)) / EMU_IN
+                    gap = below_gap if below_gap >= -0.05 else above_gap
+                    cand = {"kind": eb["kind"], "gap_in": gap, "h_overlap_frac": h_overlap / max(1.0, min(cw, ew))}
+                    if best is None or abs(cand["gap_in"]) < abs(best["gap_in"]):
+                        best = cand
+                if best is None:
+                    continue
+                gap_limit = 1.6 if cb.get("placeholder") else 0.55  # layout-defined caption placeholders may leave deliberate gaps
+                if best["h_overlap_frac"] < 0.2:
+                    add(rep, "warn", "caption_detached",
+                        f"Caption {cb['name']!r} does not align horizontally with its {best['kind']} (overlap {best['h_overlap_frac']*100:.0f}% of width)")
+                elif best["gap_in"] > gap_limit or best["gap_in"] < -0.9:
+                    add(rep, "warn", "caption_detached",
+                        f"Caption {cb['name']!r} is {abs(best['gap_in']):.2f} in from its {best['kind']}")
+        if rep["metrics"].get("overlaps"):
+            pass  # kept for structure
 
         # --- notes check ---
         has_notes = False
@@ -559,16 +727,18 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
             elif ps.get("kind") not in ("cover", "section"):
                 add(rep, "warn", "notes_missing", "No speaker notes on content slide")
 
-        # --- evidence verification ---
+        # --- evidence verification (page-scoped when source has page markers) ---
         if manifest is not None or ps:
             ev_list = ps.get("evidence") or []
             derived = {_norm_num(str(d.get("value", d) if isinstance(d, dict) else d)) for d in (ps.get("derived_numbers") or [])}
+            page_scope_available = bool(src_pages_q)
             for ev in ev_list:
                 if isinstance(ev, str):
                     ev = {"anchor": ev, "claim": "", "type": "text"}
                 anchor = str(ev.get("anchor") or "")
                 item = {"anchor": anchor, "claim": ev.get("claim", ""), "type": ev.get("type", "text"),
-                        "page": None, "labels": [], "verified": True, "notes": []}
+                        "page": None, "labels": [], "verified": True, "partial": False,
+                        "page_match": None, "quote_verified": None, "notes": []}
                 mpage = ANCHOR_PAGE_RE.search(anchor)
                 if mpage:
                     item["page"] = int(mpage.group(1))
@@ -590,51 +760,100 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
                                 item["notes"].append(f"{kind} {num} not found in extracted captions")
                             else:
                                 if item["page"] and not any(int(c.get("page", -1)) == item["page"] for c in matches):
-                                    item["verified"] = False
+                                    # label exists but on another page: partial (page mismatch), not a hard failure
+                                    item["page_match"] = False
+                                    item["partial"] = True
                                     item["notes"].append(f"{kind} {num} found on page(s) {[c.get('page') for c in matches]}, not p.{item['page']}")
                     else:
                         item["notes"].append("caption index unavailable in manifest; label unchecked")
                 if ev.get("quote"):
-                    q = re.sub(r"\s+", "", str(ev["quote"])).lower()
-                    if src_norm and q in src_norm:
+                    q_norm = _quote_norm(ev["quote"])
+                    if not q_norm:
+                        item["quote_verified"] = None
+                    elif item["page"] and item["page"] in src_pages_q:
+                        if q_norm in src_pages_q[item["page"]]:
+                            item["quote_verified"] = True
+                        elif src_q and q_norm in src_q:
+                            item["quote_verified"] = True
+                            item["page_match"] = False
+                            item["partial"] = True
+                            item["notes"].append(f"quote not on p.{item['page']} but present elsewhere in document")
+                        else:
+                            item["quote_verified"] = False
+                            item["verified"] = False
+                            item["notes"].append("quote not found in source text (normalized punctuation/whitespace)")
+                    elif src_q and q_norm in src_q:
                         item["quote_verified"] = True
                     else:
                         item["quote_verified"] = False
                         item["verified"] = False
-                        item["notes"].append("quote not found verbatim in source text")
+                        item["notes"].append("quote not found in source text (normalized punctuation/whitespace)")
                 if not item["verified"]:
                     add(rep, "fail", "evidence_unverified", f"Evidence anchor failed: {anchor} ({'; '.join(item['notes'])})",
                         anchor=anchor)
+                elif item["page_match"] is False:
+                    add(rep, "warn", "evidence_page_mismatch",
+                        f"Evidence anchor page mismatch: {anchor} ({'; '.join(item['notes'])})", anchor=anchor)
                 elif item["notes"]:
                     add(rep, "warn", "evidence_partial", f"Evidence anchor partial: {anchor} ({'; '.join(item['notes'])})")
                 rep["evidence"].append(item)
 
-            # numeric claims
+            # numeric claims (checked against anchor page(s) first when available)
             slide_text = _extract_slide_text(slide, ps)
+            all_slide_text.append(slide_text)
             anchor_text = " ".join(str(e.get("anchor", e) if isinstance(e, dict) else e) for e in ev_list)
+            anchor_pages = sorted({e["page"] for e in rep["evidence"] if e.get("page") and e.get("page") in src_pages_q})
             toks = []
             for t in NUM_RE.findall(slide_text):
                 nt = _norm_num(t)
                 if nt in anchor_text or nt in derived:
                     continue
-                # skip tiny single digits and bare 1-2 digit slide numbers unless percent/decimal
                 core = nt.rstrip("%")
                 if "." not in core and "%" not in nt and len(core.lstrip("+-")) < 2:
                     continue
                 if nt not in toks:
                     toks.append(nt)
-            unmatched = []
+
+            def _num_in(nt, nums_set, norm_text, raw_text):
+                variants = {nt, nt.lstrip("+-"), nt.rstrip("%"), nt.lstrip("+-").rstrip("%")}
+                if nt in nums_set or any(v and v in nums_set for v in variants):
+                    return True
+                # percent sign may be separated in source PDFs ("12 %") or footnote markers
+                if any(v and v.rstrip("%") and (v.rstrip("%") + "%") in norm_text for v in variants):
+                    return True
+                return False
+
+            unmatched, scoped_out = [], []
+            scope_counts = {"anchor_page": 0, "document": 0, "document_only": 0}
             for nt in toks:
                 if not src_norm:
                     unmatched.append(nt)
                     continue
-                variants = {nt, nt.lstrip("+-"), nt.rstrip("%"), nt.lstrip("+-").rstrip("%")}
-                if nt in src_nums or any(v and (v in src_nums or v in src_norm) for v in variants):
-                    continue
-                if nt in derived:
-                    continue
-                unmatched.append(nt)
-            rep["metrics"]["numeric_claims"] = {"checked": len(toks) - len(unmatched), "unmatched": unmatched}
+                if anchor_pages:
+                    on_page = any(_num_in(nt, src_pages_nums.get(p, set()), src_pages_norm.get(p, ""), src_pages_raw.get(p, ""))
+                                  for p in anchor_pages)
+                    if on_page:
+                        scope_counts["anchor_page"] += 1
+                        continue
+                    if _num_in(nt, src_nums, src_norm, src_text):
+                        scope_counts["document_only"] += 1
+                        scoped_out.append(nt)
+                        continue
+                    unmatched.append(nt)
+                else:
+                    if _num_in(nt, src_nums, src_norm, src_text):
+                        scope_counts["document"] += 1
+                        continue
+                    unmatched.append(nt)
+            checked = len(toks) - len(unmatched)
+            rep["metrics"]["numeric_claims"] = {
+                "checked": checked, "unmatched": unmatched, "scoped_out": scoped_out,
+                "anchor_pages": anchor_pages, "scope_counts": scope_counts,
+                "scope_mode": ("anchor_page" if anchor_pages else ("document" if src_norm else "unavailable")),
+            }
+            if scoped_out:
+                add(rep, "warn", "numeric_page_mismatch",
+                    f"{len(scoped_out)} numeric token(s) not on cited page(s) {anchor_pages} but present elsewhere in source: {scoped_out[:8]}")
             if unmatched:
                 add(rep, "warn", "numeric_claims_unverified",
                     f"{len(unmatched)} numeric token(s) not found in source text: {unmatched[:8]}")
@@ -697,6 +916,27 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
         findings.append({"level": "warn", "code": "explicit_font_not_installed",
                          "message": f"Explicit fonts not found locally and not in theme: {missing_fonts}", "slide": None})
 
+    # ---------- glyph coverage for theme fonts (fontTools) ----------
+    glyph_res = {"checked": False, "missing": [], "reason": "no slide text"}
+    if all_slide_text:
+        font_paths = []
+        for w in ("major", "minor"):
+            fdict = ((theme.get("fonts", {}) or {}).get(w) or {})
+            for key in ("ea", "latin"):
+                fam = fdict.get(key)
+                if fam:
+                    p = fidx.find([fam])
+                    if p and p not in font_paths:
+                        font_paths.append(p)
+        glyph_res = textfit.glyph_coverage("".join(all_slide_text), font_paths)
+        if glyph_res.get("checked") and glyph_res.get("missing"):
+            miss = glyph_res["missing"]
+            findings.append({"level": "warn", "code": "glyph_missing",
+                             "message": f"{len(miss)} non-ASCII glyph(s) missing from theme font files: {''.join(miss[:20])!r}",
+                             "slide": None, "missing": miss[:40]})
+        elif not glyph_res.get("checked"):
+            glyph_res = {**glyph_res, "font_paths": font_paths}
+
     # ---------- per-slide findings & summary ----------
     all_issues = list(findings)
     for s in slide_reports:
@@ -709,8 +949,15 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
         by_code[i["code"]] = by_code.get(i["code"], 0) + 1
     ev_all = [e for s in slide_reports for e in s["evidence"]]
     anchors_verified = sum(1 for e in ev_all if e["verified"])
+    anchors_partial = sum(1 for e in ev_all if e.get("partial"))
+    anchors_page_mismatch = sum(1 for e in ev_all if e.get("page_match") is False)
     num_checked = sum(s["metrics"].get("numeric_claims", {}).get("checked", 0) for s in slide_reports)
     num_unmatched = sum(len(s["metrics"].get("numeric_claims", {}).get("unmatched", [])) for s in slide_reports)
+    num_scoped_out = sum(len(s["metrics"].get("numeric_claims", {}).get("scoped_out", [])) for s in slide_reports)
+    num_anchor_page = sum(s["metrics"].get("numeric_claims", {}).get("scope_counts", {}).get("anchor_page", 0) for s in slide_reports)
+    num_document_only = sum(s["metrics"].get("numeric_claims", {}).get("scope_counts", {}).get("document_only", 0) for s in slide_reports)
+    num_document = sum(s["metrics"].get("numeric_claims", {}).get("scope_counts", {}).get("document", 0) for s in slide_reports)
+    overlap_count = sum(len(s["metrics"].get("overlaps", [])) for s in slide_reports)
     overall = "fail" if fails else ("warn" if warns else "pass")
     compliance = {
         "template_path": template_path,
@@ -722,21 +969,32 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
         "placeholder_shapes": totals["placeholder_shapes"],
         "slides_with_placeholder_shapes": totals["slides_with_placeholder_shapes"],
         "placeholder_inheritance_pct": round(100.0 * totals["slides_with_placeholder_shapes"] / max(1, len(prs.slides)), 1),
+        "table_placeholder_linked": totals["table_placeholders"],
+        "chart_placeholder_linked": totals["chart_placeholders"],
         "theme_fonts": theme.get("fonts"),
         "theme_colors": theme.get("colors"),
         "pictures": totals["pictures"], "tables": totals["tables"], "charts": totals["charts"],
+        "text_overlap_warnings": overlap_count,
+        "glyph_check": {"checked": glyph_res.get("checked"), "missing_count": len(glyph_res.get("missing", []) or []),
+                        "reason": glyph_res.get("reason")},
         "slide_numbers_present": slide_numbers_present,
         "title_sizes_pt": title_sizes,
     }
     report = {
-        "schema_version": "pgdeck-audit/1.0",
+        "schema_version": "pgdeck-audit/1.1",
         "deck_path": os.path.abspath(pptx_path),
         "overall": overall,
         "counts": {"fail": len(fails), "warn": len(warns), "issues": len(all_issues), "by_code": by_code},
         "template_compliance": compliance,
         "evidence": {
             "anchors_total": len(ev_all), "anchors_verified": anchors_verified,
+            "anchors_partial": anchors_partial, "anchors_page_mismatch": anchors_page_mismatch,
             "numeric_tokens_checked": num_checked, "numeric_tokens_unmatched": num_unmatched,
+            "numeric_tokens_page_mismatch": num_scoped_out,
+            "numeric_scope": {"anchor_page": num_anchor_page, "document": num_document, "document_only": num_document_only},
+            "page_scoped_checks": bool(src_pages_q),
+            "source_pages_parsed": len(src_pages_q),
+            "quote_normalization": "NFKC + punctuation/whitespace stripped",
             "manifest_used": bool(manifest), "manifest_pages": manifest_pages,
         },
         "findings": findings,
@@ -749,8 +1007,13 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
           f"- Deck: `{os.path.abspath(pptx_path)}`",
           f"- Overall: **{overall.upper()}** — {len(fails)} fail, {len(warns)} warn",
           f"- Template compliance: placeholder-linked slides {compliance['slides_with_placeholder_shapes']}/{compliance['slide_count']} "
-          f"({compliance['placeholder_inheritance_pct']}%); layouts used: {layout_usage}",
-          f"- Evidence: anchors verified {anchors_verified}/{len(ev_all)}; numeric tokens checked {num_checked}, unmatched {num_unmatched}",
+          f"({compliance['placeholder_inheritance_pct']}%); table/chart placeholders {compliance['table_placeholder_linked']}/{compliance['chart_placeholder_linked']}; "
+          f"layouts used: {layout_usage}",
+          f"- Evidence: anchors verified {anchors_verified}/{len(ev_all)} (partial {anchors_partial}, page-mismatch {anchors_page_mismatch}); "
+          f"numeric tokens checked {num_checked}, unmatched {num_unmatched}, page-mismatch {num_scoped_out}; "
+          f"page-scoped checks: {'yes' if src_pages_q else 'no'} ({len(src_pages_q)} pages)",
+          f"- Overlaps (warn): {overlap_count}; glyph coverage checked: {glyph_res.get('checked')}"
+          + (f" (missing {len(glyph_res.get('missing') or [])})" if glyph_res.get("checked") else ""),
           ""]
     if all_issues:
         md.append("## Issues")

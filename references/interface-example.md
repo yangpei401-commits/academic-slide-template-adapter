@@ -29,15 +29,17 @@ Example `case.json`:
   "output_contract": {
     "case_id": "<case_id>",
     "status": "<success|partial|failed>",
-    "pptx": "<path to editable pptx>",
-    "pdf": "<path to rendered pdf>",
-    "evidence_map": "<path to page-level evidence map>",
-    "speaker_notes": "<path to speaker notes>",
-    "slide_count": "<int>",
+    "deck_path": "<path to editable pptx>",
+    "artifacts": {
+      "presentation": "output/deck.pptx",
+      "pdf": "output/deck.pdf",
+      "evidence_map": "output/page_evidence_map.json",
+      "report": "<path to audit report>"
+    },
+    "checks": {"slide_count_target": "<slide_count_target>", "render_status": "<render status>"},
     "sources": "<list>",
     "uncertainty": "<list>",
-    "limitations": "<list>",
-    "change_log": "<path>"
+    "limitations": "<list>"
   }
 }
 ```
@@ -49,8 +51,10 @@ SKILL_DIR=/skills/weekly-skill
 cd /app/work
 python3 $SKILL_DIR/scripts/deckctl.py doctor --work /app/work
 python3 $SKILL_DIR/scripts/deckctl.py extract-source /input --out /app/work/source
-python3 $SKILL_DIR/scripts/deckctl.py inspect-template /input/materials/Academic_Template.pptx --out /app/work
+python3 $SKILL_DIR/scripts/deckctl.py inspect-template /input/materials/Academic_Template.pptx --out /app/work --brief
 # write /app/work/deck_plan.json (see excerpt below)
+python3 $SKILL_DIR/scripts/deckctl.py validate-plan /app/work/deck_plan.json \
+    --template /input/materials/Academic_Template.pptx --out /app/work
 python3 $SKILL_DIR/scripts/deckctl.py build /app/work/deck_plan.json \
     --template /input/materials/Academic_Template.pptx --out /app/work/deck.pptx --work /app/work
 python3 $SKILL_DIR/scripts/deckctl.py audit /app/work/deck.pptx \
@@ -116,7 +120,8 @@ python3 $SKILL_DIR/scripts/deckctl.py pipeline --input-dir /input \
         "path": "assets/figure_1.png",
         "caption": "Figure 1 | Accuracy across five evaluation folds.",
         "source_ref": "p.1 Fig. 1",
-        "mode": "cover", "focal": [0.5, 0.5]
+        "mode": "cover", "focal": [0.5, 0.5],
+        "alt": "折线图：Method A 与基线在五折上的准确率"
       },
       "notes": "图 1 给出五折上的准确率，Method A 在每一折都高于基线。",
       "evidence": [{"anchor": "p.1 Fig. 1", "claim": "五折准确率对比", "type": "figure"}]
@@ -136,6 +141,7 @@ python3 $SKILL_DIR/scripts/deckctl.py pipeline --input-dir /input \
   page_evidence_map.json/.md
   speaker_notes.md
   template_report.json/.md
+  template_brief.md/.json
   audit_report.json/.md     # overall: pass or warn, fail: 0 for a clean run
   render_report.json/.md    # status ok/warn; pages=3; page_count_match=true
   build_report.json/.md
@@ -151,8 +157,17 @@ Illustrative `result.json` excerpt (values are synthetic):
   "status": "success",
   "summary": "3 slides; status=success; audit_fails=0; audit_warns=0; render=ok",
   "slide_count": 3,
+  "deck_path": "deck.pptx",
   "pptx": "deck.pptx",
   "pdf": "deck.pdf",
+  "artifacts": {
+    "presentation": "output/deck.pptx",
+    "pdf": "output/deck.pdf",
+    "evidence_map": "output/page_evidence_map.json",
+    "report": "audit_report.json"
+  },
+  "checks": {"slide_count_target": 3, "render_status": "success"},
+  "contract_fill": {"contract_present": true, "fields_filled": 9, "unresolved": []},
   "page_evidence_map": "page_evidence_map.json",
   "speaker_notes": "speaker_notes.md",
   "template_compliance": {
@@ -161,7 +176,7 @@ Illustrative `result.json` excerpt (values are synthetic):
     "placeholder_inheritance_pct": 100.0,
     "layout_usage": {"Title Slide": 1, "Title and Content": 1, "Picture with Caption": 1}
   },
-  "evidence_verification": {"anchors_total": 4, "anchors_verified": 4},
+  "evidence_verification": {"anchors_total": 4, "anchors_verified": 4, "page_scoped_checks": true},
   "render_check": {"status": "ok", "pages": 3, "page_count_match": true},
   "limitations": [],
   "output_contract_preserved": true

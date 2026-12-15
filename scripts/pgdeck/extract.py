@@ -118,10 +118,91 @@ def _pdf_page_count(pdf: str, pages: list[str] | None):
     return len(pages) if pages is not None else None
 
 
+def _fitz_pdf_assets(pdf: str, assets_dir: str, pages_dir: str, captions: list[dict], result: dict):
+    """PyMuPDF fallback: embedded images (if poppler missing), caption-guided page crops at ~220 DPI."""
+    try:
+        import fitz  # type: ignore
+        doc = fitz.open(pdf)
+    except Exception as e:
+        result.setdefault("notes", []).append(f"pymupdf unavailable/failed: {e}")
+        return
+    try:
+        if not result.get("assets"):
+            for pno in range(1, min(len(doc), 32) + 1):
+                page = doc[pno - 1]
+                for idx, im in enumerate(page.get_images(full=True)):
+                    try:
+                        xref, w, h = im[0], im[2], im[3]
+                    except Exception:
+                        continue
+                    if w < 220 or h < 150:
+                        continue
+                    try:
+                        pix = fitz.Pixmap(doc, xref)
+                        if pix.n - pix.alpha >= 4:
+                            pix = fitz.Pixmap(fitz.csRGB, pix)
+                        fn = f"fitz_p{pno:02d}_{idx+1}.png"
+                        fp = os.path.join(assets_dir, fn)
+                        pix.save(fp)
+                        result["assets"].append({"page": pno, "path": fp, "file": fn, "width": w, "height": h,
+                                                 "px": [w, h], "method": "pymupdf"})
+                    except Exception:
+                        continue
+        cap_pages = sorted({c["page"] for c in captions})[:24]
+        rendered_pages = {r.get("page") for r in result.get("page_renders", [])}
+        for pno in cap_pages:
+            if pno < 1 or pno > len(doc):
+                continue
+            page = doc[pno - 1]
+            pr = page.rect
+            # full page render (200 dpi) when poppler did not render it
+            if pno not in rendered_pages:
+                try:
+                    pix = page.get_pixmap(dpi=200)
+                    fn = f"page_{pno:02d}.png"
+                    fp = os.path.join(pages_dir, fn)
+                    pix.save(fp)
+                    result["page_renders"].append({"page": pno, "path": fp, "dpi": 200, "method": "pymupdf"})
+                except Exception:
+                    pass
+            page_assets = [a["path"] for a in result.get("assets", []) if a.get("page") == pno]
+            for c in [c for c in captions if c["page"] == pno][:6]:
+                clip = None
+                try:
+                    needle = f"{c.get('label', '')} {c.get('number', '')}".strip()
+                    rects = page.search_for(needle) if needle else []
+                    if rects:
+                        cap_top = min(r.y0 for r in rects)
+                        top = pr.height * 0.055
+                        bottom = max(cap_top - 4, top + pr.height * 0.18)
+                        clip = fitz.Rect(pr.x0, top, pr.x1, min(bottom, pr.y1 - pr.height * 0.04))
+                    else:
+                        # fallback: crop upper 80% of the page (region above typical caption line)
+                        clip = fitz.Rect(pr.x0, pr.height * 0.055, pr.x1, pr.y1 - pr.height * 0.16)
+                    if clip is None or clip.height < pr.height * 0.12:
+                        clip = fitz.Rect(pr.x0, pr.height * 0.055, pr.x1, pr.y1 - pr.height * 0.16)
+                    pix = page.get_pixmap(dpi=220, clip=clip)
+                    fn = f"crop_p{pno:02d}_{c.get('kind', 'figure')}{c.get('number', '')}.png"
+                    fp = os.path.join(assets_dir, fn)
+                    pix.save(fp)
+                    result.setdefault("figure_assets", []).append({
+                        "page": pno, "kind": c.get("kind"), "label": c.get("label"), "number": c.get("number"),
+                        "caption": c.get("text", "")[:160], "path": fp, "file": fn, "type": "page_crop",
+                        "method": "pymupdf", "dpi": 220, "px": [pix.width, pix.height],
+                        "bbox_pt": [round(clip.x0, 1), round(clip.y0, 1), round(clip.x1, 1), round(clip.y1, 1)],
+                        "embedded_image_candidates": page_assets[:4],
+                    })
+                except Exception as e:
+                    result.setdefault("notes", []).append(f"page crop failed p{pno}: {e}")
+        result.setdefault("tools", {})["pymupdf"] = "fitz"
+    except Exception as e:
+        result.setdefault("notes", []).append(f"fitz asset extraction failed: {e}")
+
+
 def _extract_pdf_assets(pdf: str, page_count: int | None, assets_dir: str, pages_dir: str,
                         captions: list[dict], work: dict):
-    """Extract embedded images and page renders with poppler when available."""
-    result = {"assets": [], "page_renders": [], "tools": {}}
+    """Extract embedded images and page renders with poppler; supplement with PyMuPDF (crops)."""
+    result = {"assets": [], "page_renders": [], "figure_assets": [], "tools": {}}
     ensure_dir(assets_dir)
     ensure_dir(pages_dir)
     image_pages = set()
@@ -169,6 +250,8 @@ def _extract_pdf_assets(pdf: str, page_count: int | None, assets_dir: str, pages
                 for fn in sorted(os.listdir(pages_dir)):
                     if fn.startswith(f"page_{page:02d}") and fn.lower().endswith(".png"):
                         result["page_renders"].append({"page": page, "path": os.path.join(pages_dir, fn)})
+    # PyMuPDF supplement: embedded images if missing, caption-guided crops at 220 dpi
+    _fitz_pdf_assets(pdf, assets_dir, pages_dir, captions, result)
     return result
 
 
@@ -220,6 +303,7 @@ def extract_source(input_dir: str, out_dir: str, render_pages: bool = True) -> d
         "candidate_templates": [],
         "candidate_decks": [],
         "images": [],
+        "figure_assets": [],
         "warnings": [],
         "tools": {},
     }
@@ -282,6 +366,9 @@ def extract_source(input_dir: str, out_dir: str, render_pages: bool = True) -> d
                     for r in assets.get("page_renders", []):
                         r["source"] = rel
                         manifest.setdefault("page_renders", []).append(r)
+                    for fa in assets.get("figure_assets", []):
+                        fa["source"] = rel
+                        manifest["figure_assets"].append(fa)
                     if assets.get("errors"):
                         manifest["warnings"] += [f"pdfimages: {e}" for e in assets["errors"][:5]]
                 continue
@@ -330,6 +417,31 @@ def extract_source(input_dir: str, out_dir: str, render_pages: bool = True) -> d
                     pass
                 continue
             # JSON/YAML other inputs are inventoried only
+    # attach image candidates (embedded images / caption-guided page crops) to figure & table captions
+    for c in manifest["figures"] + manifest["tables"]:
+        cands = []
+        for fa in manifest["figure_assets"]:
+            if (fa.get("source") == c.get("source") and fa.get("page") == c.get("page")
+                    and fa.get("kind") == c.get("kind")
+                    and str(fa.get("number", "")).lower() == str(c.get("number", "")).lower()):
+                cands.append({"path": fa["path"], "type": fa.get("type"), "px": fa.get("px")})
+        if not cands:
+            for im in manifest["images"]:
+                if im.get("source") == c.get("source") and im.get("page") == c.get("page") and im.get("kind") != "input_image":
+                    cands.append({"path": im["path"], "type": "embedded_image",
+                                  "px": im.get("px") or [im.get("width"), im.get("height")]})
+        if cands:
+            c["image_candidates"] = cands
+    for fa in manifest["figure_assets"]:
+        if not any(c.get("source") == fa.get("source") and c.get("page") == fa.get("page")
+                   and c.get("kind") == fa.get("kind")
+                   and str(c.get("number", "")).lower() == str(fa.get("number", "")).lower()
+                   for c in manifest["figures"] + manifest["tables"]):
+            entry = {"source": fa.get("source"), "label": fa.get("label"), "kind": fa.get("kind"),
+                     "number": fa.get("number"), "page": fa.get("page"), "text": fa.get("caption", ""),
+                     "_caption_inferred": True, "image_candidates": [{"path": fa["path"], "type": fa.get("type"), "px": fa.get("px")}]}
+            (manifest["tables"] if fa.get("kind") == "table" else manifest["figures"]).append(entry)
+
     manifest["documents"] = docs
     source_text_path = os.path.join(out_dir, "source_text.md")
     with open(source_text_path, "w", encoding="utf-8") as f:
@@ -341,7 +453,7 @@ def extract_source(input_dir: str, out_dir: str, render_pages: bool = True) -> d
     # simple markdown summary
     md = [f"# Source extraction summary", "",
           f"- Input: `{manifest['input_dir']}`",
-          f"- Documents: {len(docs)} | Figures captions: {len(manifest['figures'])} | Table captions: {len(manifest['tables'])} | Images: {len(manifest['images'])}",
+          f"- Documents: {len(docs)} | Figures captions: {len(manifest['figures'])} | Table captions: {len(manifest['tables'])} | Images: {len(manifest['images'])} | Figure assets (crops/embedded): {len(manifest['figure_assets'])}",
           f"- Candidate templates: {manifest['candidate_templates']}",
           f"- Candidate starting decks: {manifest['candidate_decks']}", ""]
     for d in docs:
@@ -397,7 +509,7 @@ def _shape_text_paragraphs(shape):
     return paras
 
 
-def extract_deck(deck_path: str, out_dir: str) -> dict:
+def extract_deck(deck_path: str, out_dir: str, render: bool = False) -> dict:
     """Extract an existing starting deck into structured JSON + plan skeleton + assets."""
     try:
         from pptx import Presentation
@@ -435,6 +547,7 @@ def extract_deck(deck_path: str, out_dir: str) -> dict:
         tables = []
         charts = []
         other_shapes = []
+        complex_list = []
 
         def walk(shapes, depth=0):
             nonlocal img_counter, title, title_shape_id
@@ -450,6 +563,26 @@ def extract_deck(deck_path: str, out_dir: str) -> dict:
                     "left_in": emu_to_in(getattr(shape, "left", 0) or 0), "top_in": emu_to_in(getattr(shape, "top", 0) or 0),
                     "width_in": emu_to_in(getattr(shape, "width", 0) or 0), "height_in": emu_to_in(getattr(shape, "height", 0) or 0),
                 }
+                # complex constructs that a rebuild may not reproduce faithfully
+                ctype = None
+                xml_l = ""
+                try:
+                    xml_l = ooxml.etree.tostring(shape._element, encoding="unicode")
+                except Exception:
+                    pass
+                if st_name == "GROUP":
+                    ctype = "group"
+                elif st_name in ("LINE", "CONNECTOR") and not getattr(shape, "has_text_frame", False):
+                    ctype = "connector"
+                elif "dgm:" in xml_l or "smartArt" in xml_l or "diagram" in xml_l.lower():
+                    ctype = "smartart"
+                elif "oleObj" in xml_l or "OLE" in st_name:
+                    ctype = "ole_object"
+                elif "custGeom" in xml_l:
+                    ctype = "custom_geometry"
+                if ctype:
+                    base["complex"] = ctype
+                    complex_list.append({"name": base["name"], "type": ctype})
                 if st_name == "GROUP" and hasattr(shape, "shapes"):
                     base["children"] = []
                     rec["shapes"].append(base)
@@ -534,6 +667,7 @@ def extract_deck(deck_path: str, out_dir: str) -> dict:
         rec["tables"] = tables
         rec["charts"] = charts
         rec["other_shapes"] = other_shapes
+        rec["complex_shapes"] = complex_list
         slides_out.append(rec)
 
         # ---- skeleton plan slide ----
@@ -597,12 +731,36 @@ def extract_deck(deck_path: str, out_dir: str) -> dict:
             }
         plan_slides.append(pslide)
 
+    rendered = {"requested": bool(render)}
+    if render:
+        try:
+            from . import render as render_mod
+            rr = render_mod.render_deck(deck_path, os.path.join(out_dir, "starting_deck.pdf"),
+                                        os.path.join(out_dir, "starting_pages"), out_dir)
+            rendered.update({"status": rr.get("status"), "pages": rr.get("pages"), "pdf": rr.get("pdf_path"),
+                             "previews": rr.get("previews", {}).get("files", []),
+                             "issues": rr.get("issues", [])[:6]})
+            for i, s in enumerate(slides_out, start=1):
+                p = os.path.join(out_dir, "starting_pages", f"slide-{i:02d}.png")
+                if os.path.exists(p):
+                    s["page_render"] = p
+                    if i - 1 < len(plan_slides):
+                        plan_slides[i - 1]["_page_render"] = p
+        except Exception as e:
+            rendered.update({"status": "error", "error": str(e)})
+    else:
+        rendered["hint"] = ("Re-run with --render when the starting deck contains complex shapes "
+                            "(groups/SmartArt/OLE/custom geometry): PNG page renders give controlled image fallbacks.")
+    complex_all = [{"slide": s["slide"], **c} for s in slides_out for c in s.get("complex_shapes", [])]
     deck_report = {
-        "schema_version": "pgdeck-starting-deck/1.0",
+        "schema_version": "pgdeck-starting-deck/1.1",
         "deck_path": deck_path,
         "sha256": sha256_file(deck_path),
         "slide_size_in": {"width": emu_to_in(sw), "height": emu_to_in(sh)},
         "slide_count": len(slides_out),
+        "complex_shapes": complex_all,
+        "complex_shape_count": len(complex_all),
+        "rendered": rendered,
         "slides": slides_out,
     }
     plan = {
@@ -622,7 +780,10 @@ def extract_deck(deck_path: str, out_dir: str) -> dict:
     write_json(os.path.join(out_dir, "starting_plan_skeleton.json"), plan)
     # markdown summary
     md = [f"# Starting deck extraction: {os.path.basename(deck_path)}", "",
-          f"- Slides: {len(slides_out)} | Size: {emu_to_in(sw)}x{emu_to_in(sh)} in", ""]
+          f"- Slides: {len(slides_out)} | Size: {emu_to_in(sw)}x{emu_to_in(sh)} in",
+          f"- Complex shapes: {len(complex_all)}"
+          + (f" ({', '.join(sorted({c['type'] for c in complex_all}))})" if complex_all else ""),
+          f"- Rendered page images: {rendered.get('status') or 'not requested'}", ""]
     for s in slides_out:
         md.append(f"## Slide {s['slide']} — layout: {s['layout_name']!r}")
         if s["title"]:
@@ -634,8 +795,15 @@ def extract_deck(deck_path: str, out_dir: str) -> dict:
             md.append(f"- Figures: {[f['path'] for f in s['figures']]}")
         if s["tables"]:
             md.append(f"- Tables: {len(s['tables'])}")
+        if s.get("complex_shapes"):
+            md.append(f"- Complex shapes: {[c['type'] + ':' + c['name'] for c in s['complex_shapes']]}")
+        if s.get("page_render"):
+            md.append(f"- Page render: {s['page_render']}")
         if s["notes"]:
             md.append(f"- Notes: {s['notes'][:160].replace(chr(10), ' / ')}")
+        md.append("")
+    if rendered.get("requested") and rendered.get("status") not in ("ok", "warn"):
+        md.append(f"> Render unavailable/failed: {rendered.get('status')} {rendered.get('error') or ''}")
         md.append("")
     with open(os.path.join(out_dir, "starting_deck.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(md) + "\n")

@@ -11,21 +11,24 @@
 
 ## Renderer (`office-renderer`) discovery
 
-1. Run `doctor`; check `capabilities.binaries` and `resources_yaml_excerpt`.
-2. If a binary named `office-renderer` exists, run it with `--help` (and with no args) to see whether it takes `convert <in> --out <pdf>`, `<in> <pdf>`, etc. The renderer tries several common forms automatically; if none match, pass the exact form with placeholders:
+1. Run `doctor`; check `capabilities.binaries`, `capabilities.resources_hints`, `resources_yaml_excerpt` and `env_renderer_cmd`.
+2. If a binary named `office-renderer` exists, run it with `--help` (and with no args) to see whether it takes `convert <in> --out <pdf>`, `<in> <pdf>`, etc. The renderer reads `--help` (looks for `convert`, `--output/--out/-o`, `--input/-i`, `--format/-f`, `{in}/{out}/{outdir}` placeholders), tries a wide set of argument forms, and accepts a PDF found in `{outdir}` — but a result only counts if it starts with `%PDF`. If none match, pass the exact form with placeholders or export `PGDECK_RENDERER_CMD`:
    ```bash
    deckctl.py render deck.pptx --pdf-out deck.pdf --previews-dir previews --work work \
        --renderer-cmd '"office-renderer" convert {in} --output {out}'
+   # or once per shell:
+   export PGDECK_RENDERER_CMD='"office-renderer" convert {in} --output {out}'
    ```
    Placeholders are replaced per argument token after quote-aware splitting, so quoted paths with spaces and Windows backslashes work (`"{in}"` is not required; templating happens before splitting).
 3. If the runtime `pdf-render-tool` is a separate binary for PDF→PNG, the built-in Poppler/PyMuPDF path is usually enough; otherwise convert the PDF to PNG with the runtime tool and place files as `previews/slide-01.png…` before `finalize` (note the manual step in change/log).
-4. If no renderer exists at all: finish with the PPTX, audit and reports; `render` returns `status: "unavailable"`, `finalize` sets `status: "partial"` with the limitation. Never fabricate a PDF.
+4. If PDFs are present but Poppler fonts/images tools (`pdffonts`, `pdfimages`, `pdfinfo`) are missing, the render report falls back to PyMuPDF or pypdf for pages/fonts/images (fields may be `null` when neither is installed); this is recorded in `summary.fonts_source/images_source` and never crashes the check.
+5. If no renderer exists at all: finish with the PPTX, audit and reports; `render` returns `status: "unavailable"`, `finalize` sets `status: "partial"` with the limitation. Never fabricate a PDF.
 
 ## PDF text / asset extraction
 
 - `extract-source` chooses `pdftotext -layout` → PyMuPDF (`fitz`) → `pypdf`.
 - If no text is detected (scanned PDF), run the runtime OCR tool, save the OCR text as `source_text.md` in the work directory and mention OCR in plan `uncertainty` and `result.limitations`. Do not invent pages/figures.
-- If `pdftoppm`/`pdfimages` are absent, page renders are skipped; you can still crop figures from a PDF via PyMuPDF (`page.get_pixmap(dpi=200)`) or the runtime `pdf-render-tool` and save PNGs under `/app/work/assets/`.
+- When `pdfimages`/`pdftoppm` are absent, PyMuPDF supplements embedded images and caption-guided page crops (~220 DPI, bbox recorded) when `fitz` is installed; the manifest field `figure_assets` and each caption's `image_candidates` list what was found. If neither Poppler nor PyMuPDF is available, crop from the runtime `pdf-render-tool` or record the limitation.
 - Caption text may include the next lines; the extractor stops at headings/numbered sections. When in doubt, read the page text around `<!-- page: N -->`.
 
 ## Template problems
@@ -47,10 +50,10 @@
 
 ## Starting deck edge cases
 
-- Prefer `inplace` when the starting deck already uses the target template masters/layouts: it preserves all shapes, charts and diagrams.
-- If the starting deck uses a different template, extract it (`extract-deck`) and rebuild on the target template. Complex vector diagrams/group shapes cannot be recreated natively by the builder:
+- Prefer `inplace` when the starting deck already uses the target template masters/layouts: it preserves all shapes, charts and diagrams, and also fixes title-size outliers and squeezed table rows.
+- If the starting deck uses a different template, extract it (`extract-deck`) and rebuild on the target template. The extraction report lists `complex_shapes` (`group`, `connector`, `smartart`, `ole_object`, `custom_geometry`). Complex vector diagrams/group shapes cannot be recreated natively by the builder:
   - keep the slide's text/pictures/tables/charts;
-  - if a diagram is essential, render/export it as a high-resolution PNG (e.g. from `pdf-render-tool` or the runtime office renderer), place it as a figure with proportional scaling, and record this substitution in `notes`, `change_log` and `result.limitations`;
+  - run `extract-deck --render` to get controlled page renders (`starting_pages/slide-XX.png`, `rendered.status` in `starting_deck.json`), place the needed page as a figure (`_page_render` is already in the skeleton) with proportional scaling, and record this substitution in `notes`, `change_log` and `result.limitations`;
   - never stretch or silently drop it.
 - `extract-deck` marks `_needs_review: true`; metrics cards may appear as bullets in the skeleton — consolidate them into `metrics` or bullets as appropriate.
 
@@ -59,8 +62,12 @@
 - `text_overflow` at floor: the content is genuinely too much for the chosen layout. Shorten to ≤ 4–5 bullets, move detail to notes, or use a layout with a larger body area (e.g. Two Content with columns, or split into two slides if the slide count allows).
 - `image_low_ppi`: enlarge the source crop rather than the displayed image; re-render the PDF page at 200–300 DPI and crop the figure.
 - `numeric_claims_unverified`: check the number in `source_text.md`; if it is a sum/difference/percentage, either state the source numbers and add a `derived_numbers` entry with the derivation, or remove the computed value.
-- `evidence_unverified`: the anchor page/figure may follow the source's own numbering (e.g. "Extended Data Fig. 1", "Supplementary Fig. 2"); use a label the extractor captured, or add a page/quote that can be verified.
+- `evidence_unverified`: the anchor page/figure may follow the source's own numbering (e.g. "Extended Data Fig. 1", "Supplementary Fig. 2"); use a label the extractor captured, or add a page/quote that can be verified. A label/quote that exists on another page is only `evidence_page_mismatch` (warn).
+- `shape_overlap` / `title_wraps` / `caption_detached`: shorten the title so it holds one line, trim/split bullets, choose a layout with a larger body or a caption placeholder, or reduce the number of metrics cards; rebuild and check the preview PNG.
+- `glyph_missing`: fontTools found non-ASCII characters absent from the theme font files; replace exotic symbols (arrows, math signs) with supported characters or select a theme/CJK font that covers them.
+- `validate-plan` errors: the CLI prints exact JSON paths (`slides[2].figure file not found: ...`); fix those before building — `build` refuses invalid plans.
 - `slide_count_mismatch`: the fixed count in `case.json`/`task.md` wins; merge or split slides in the plan.
+- `verify-output` contract failures: inspect `result.json.contract_fill.unresolved` and `contract_file_mapping` (paths with unresolved `<...>` are skipped); fix the contract key names or the plan `case_id`.
 
 ## Time/budget overrun
 

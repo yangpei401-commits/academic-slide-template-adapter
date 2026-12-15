@@ -151,6 +151,15 @@ def _set_run_color(run, color: str, theme: dict):
     rPr.insert(0, fill)
 
 
+def _set_run_scheme(run, scheme: str, alpha: int | None = None):
+    """Set a run color by theme scheme token (accent1/tx1/lt1/dk2...), keeping theme linkage."""
+    rPr = run._r.get_or_add_rPr()
+    for el in rPr.findall(qn("a:solidFill")):
+        rPr.remove(el)
+    a = f'<a:alpha val="{int(alpha)}"/>' if alpha else ""
+    rPr.insert(0, parse_xml(f'<a:solidFill xmlns:a="{NS_A}"><a:schemeClr val="{scheme}">{a}</a:schemeClr></a:solidFill>'))
+
+
 def _set_sp_fill(shape, scheme: str | None = None, rgb: str | None = None, alpha: int | None = None):
     spPr = shape._element.spPr
     for tag in ("a:noFill", "a:solidFill", "a:gradFill", "a:pattFill", "a:blipFill", "a:grpFill"):
@@ -247,6 +256,75 @@ def _remove_shape(shape):
     parent = el.getparent()
     if parent is not None:
         parent.remove(el)
+
+
+def _set_alt_text(shape, alt: str | None):
+    """Write alt text (descr) onto sp/pic/graphicFrame/cxnSp cNvPr."""
+    if not alt:
+        return False
+    try:
+        el = shape._element
+        for tag in ("p:nvPicPr", "p:nvGraphicFramePr", "p:nvSpPr", "p:nvCxnSpPr", "p:nvGrpSpPr"):
+            nv = el.find(qn(tag))
+            if nv is None:
+                continue
+            cNvPr = nv.find(qn("p:cNvPr"))
+            if cNvPr is not None:
+                cNvPr.set("descr", str(alt)[:512])
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _xml_ph(shape):
+    """Return (idx, type, element) for an XML placeholder on sp/pic/graphicFrame, else None."""
+    try:
+        el = shape._element
+        for tag in ("p:nvSpPr", "p:nvPicPr", "p:nvGraphicFramePr"):
+            nv = el.find(qn(tag))
+            if nv is None:
+                continue
+            ph = nv.find(qn("p:nvPr"))
+            ph = ph.find(qn("p:ph")) if ph is not None else None
+            if ph is not None:
+                return (ph.get("idx"), ph.get("type", "obj"), ph)
+    except Exception:
+        pass
+    return None
+
+
+def _link_graphic_frame_to_placeholder(gf, ph) -> int | None:
+    """Attach <p:ph idx=.../> to a table/chart graphicFrame so it stays layout-linked.
+
+    The original placeholder is removed afterwards; the graphicFrame takes over its
+    placeholder identity (ph idx/type, shape name). Returns the linked idx or None.
+    """
+    try:
+        src = ph._element.find(f"./{{{NS_P}}}nvSpPr/{{{NS_P}}}nvPr/{{{NS_P}}}ph")
+        if src is None:
+            return None
+        nv = gf._element.find(qn("p:nvGraphicFramePr"))
+        if nv is None:
+            return None
+        nvPr = nv.find(qn("p:nvPr"))
+        if nvPr is None:
+            nvPr = etree.SubElement(nv, qn("p:nvPr"))
+        for old in nvPr.findall(qn("p:ph")):
+            nvPr.remove(old)
+        ph_new = etree.SubElement(nvPr, qn("p:ph"))
+        if src.get("idx") is not None:
+            ph_new.set("idx", src.get("idx"))
+        if src.get("type") is not None:
+            ph_new.set("type", src.get("type"))
+        c_ph = ph._element.find(f"./{{{NS_P}}}nvSpPr/{{{NS_P}}}cNvPr")
+        c_gf = nv.find(qn("p:cNvPr"))
+        if c_ph is not None and c_gf is not None:
+            c_gf.set("name", c_ph.get("name") or c_gf.get("name") or "Content Placeholder")
+        idx = src.get("idx")
+        return int(idx) if idx is not None and str(idx).isdigit() else 0
+    except Exception:
+        return None
 
 
 def _layout_report_map(template_report: dict):
@@ -484,9 +562,16 @@ def _content_rect(prs, slide, groups, plan_meta, reserve_footer=True):
     sw_in, sh_in = emu_to_in(sw), emu_to_in(sh)
     margin_x = int((0.55 if sw_in >= 11.0 else 0.45) * 914400)
     title_bottom = int(0.95 * 914400)
-    if groups["title"]:
+    t = groups.get("_title_shape")
+    if t is None and groups.get("title"):
         t = groups["title"][0]["shape"]
-        title_bottom = max(title_bottom, int(t.top + t.height + (0.14 * 914400)))
+    if t is None:
+        t = groups.get("_title_textbox")
+    if t is not None:
+        try:
+            title_bottom = max(title_bottom, int(t.top + t.height + (0.14 * 914400)))
+        except Exception:
+            pass
     footer_reserve = int((0.55 if reserve_footer else 0.25) * 914400)
     top = min(title_bottom, int(sh * 0.42))
     left = margin_x
@@ -766,7 +851,8 @@ def _add_table(slide, rect, spec, theme, latin_path, ea_path, reserve_caption=Tr
     for ri, h in enumerate(row_heights):
         table.rows[ri].height = Emu(int(h * 12700))
     accent_hex = theme.get("colors", {}).get("accent1", "4472C4")
-    header_text_hex = _best_text_hex(accent_hex, theme)
+    dk_hex = theme.get("colors", {}).get("dk1", "000000")
+    header_scheme = "lt1" if contrast_ratio("FFFFFF", accent_hex) >= contrast_ratio(dk_hex, accent_hex) else "dk1"
     for ri in range(n_rows):
         for ci in range(n_cols):
             cell = table.cell(ri, ci)
@@ -784,7 +870,7 @@ def _add_table(slide, rect, spec, theme, latin_path, ea_path, reserve_caption=Tr
             if ri == 0:
                 run.font.bold = True
                 _set_cell_fill(cell, scheme="accent1")
-                run.font.color.rgb = _theme_to_rgb(header_text_hex)
+                _set_run_scheme(run, header_scheme)
             else:
                 if spec.get("zebra", True) and ri % 2 == 0:
                     _set_cell_fill(cell, scheme="lt2")
@@ -870,7 +956,7 @@ def _add_metrics(slide, rect, metrics, theme, latin_path, ea_path):
     card_h = min(int(1.65 * 914400), rect["height"])
     accent_hex = theme.get("colors", {}).get("accent1", "4472C4")
     lt2 = theme.get("colors", {}).get("lt2", "F2F2F2")
-    value_hex = accent_hex if contrast_ratio(accent_hex, lt2) >= 3.0 else theme.get("colors", {}).get("dk2", "1F3864")
+    value_scheme = "accent1" if contrast_ratio(accent_hex, lt2) >= 3.0 else "dk2"
     for i, m in enumerate(metrics[:n]):
         left = rect["left"] + i * (card_w + gap)
         shp = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Emu(left), Emu(rect["top"]), Emu(card_w), Emu(card_h))
@@ -886,11 +972,13 @@ def _add_metrics(slide, rect, metrics, theme, latin_path, ea_path):
         p1 = tf.paragraphs[0]
         p1.alignment = PP_ALIGN.CENTER
         r1 = p1.add_run(); r1.text = str(m.get("value", ""))
-        r1.font.size = Pt(30); r1.font.bold = True; r1.font.color.rgb = _theme_to_rgb(value_hex)
+        r1.font.size = Pt(30); r1.font.bold = True
+        _set_run_scheme(r1, value_scheme)
         p2 = tf.add_paragraph()
         p2.alignment = PP_ALIGN.CENTER
         r2 = p2.add_run(); r2.text = str(m.get("label", ""))
-        r2.font.size = Pt(12); r2.font.color.rgb = _theme_to_rgb(theme.get("colors", {}).get("dk1", "000000"))
+        r2.font.size = Pt(12)
+        _set_run_scheme(r2, "tx1")
     # source refs caption
     refs = []
     for m in metrics[:n]:
@@ -1065,12 +1153,16 @@ def _theme_font_paths(theme: dict, bold=False):
 
 
 def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str, options=None) -> dict:
+    from . import plan as plan_mod
     _require_pptx()
     options = options or {}
     plan = read_json(plan_path)
     if plan is None:
         die(f"Plan not found: {plan_path}", 2)
-    warns = _validate_plan(plan)
+    vrep = plan_mod.validate_plan(plan, plan_path=plan_path)
+    if not vrep["ok"]:
+        die("Plan validation failed:\n" + plan_mod.format_report(vrep), 2)
+    warns = _validate_plan(plan) + [f"plan: {w}" for w in vrep["warnings"]]
     ensure_dir(work_dir)
     ensure_dir(os.path.dirname(os.path.abspath(out_path)))
     template_report_path = os.path.join(os.path.dirname(os.path.abspath(template_path)), "_unused")
@@ -1129,6 +1221,7 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
                 rec["fills"]["title"] = title_fit
                 if fit["size_pt"] != round(title_base) or fit["overflow"]:
                     add_change("title_fit", {"from_pt": round(title_base, 1), "to_pt": fit["size_pt"], "overflow": fit["overflow"]})
+                groups["_title_shape"] = trec["shape"]
                 groups["title"] = groups["title"][1:]
             else:
                 rect = {"left": int(0.55 * 914400) if sw_in >= 11 else int(0.45 * 914400),
@@ -1366,8 +1459,20 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
                             brec = groups["body"][0]
                             ph = brec["shape"]
                             box = {"left": ph.left, "top": ph.top, "width": ph.width, "height": ph.height}
-                            # try placeholder-linked picture for OBJECT/BODY placeholder
-                            try:
+                            if mode == "contain" and cap_h:
+                                # contain semantics + caption band below: replace placeholder with contained picture
+                                box["height"] = max(int(0.6 * 914400), box["height"] - cap_h - cap_gap)
+                                _remove_shape(ph)
+                                groups["body"] = groups["body"][1:]
+                                pic, crop = _add_picture_shape(slide, box, fpath, mode="contain", focal=focal, extra_crop=extra_crop)
+                                fig_fit = {"placeholder": False, "fallback": "contain picture in placeholder geometry (caption band reserved)",
+                                           "mode": "contain", "px": list(_image_px(fpath)),
+                                           "box_in": [round(box["width"] / 914400, 3), round(box["height"] / 914400, 3)]}
+                                add_change("placeholder_fallback", {"role": "figure",
+                                                                    "reason": "contain mode reserves caption band; placeholder replaced"})
+                                display_rect = box
+                            else:
+                              try:
                                 pic = _fill_image_placeholder(ph, fpath, focal=focal if mode == "cover" else None, extra_crop=extra_crop)
                                 iw, ih = _image_px(fpath)
                                 fig_fit = {"placeholder": True, "placeholder_idx": brec["idx"], "placeholder_type": brec["type"],
@@ -1376,7 +1481,7 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
                                 groups["body"] = groups["body"][1:]
                                 display_rect = box
                                 pic = None
-                            except Exception as e:
+                              except Exception as e:
                                 rec["warnings"].append(f"placeholder picture failed ({e}); using geometry fallback")
                                 _remove_shape(ph)
                                 groups["body"] = groups["body"][1:]
@@ -1419,11 +1524,20 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
                         rec["fills"]["caption"] = {"placeholder": False, "fallback": "textbox", "text": cap_text[:120]}
                 rec["fills"]["figure"] = fig_fit
                 add_change("figure", {"path": os.path.basename(fpath), **{k: v for k, v in fig_fit.items() if k in ("mode", "placeholder", "inherits_geometry")}})
+                # accessibility alt text on the figure picture(s) of this slide
+                try:
+                    f_alt = figure.get("alt") or ("Figure" + (": " + figure.get("caption") if figure.get("caption") else ""))
+                    for sh in slide.shapes:
+                        if hasattr(sh, "image"):
+                            _set_alt_text(sh, f_alt)
+                except Exception:
+                    pass
                 exhibit_placed = True
 
         # --- table ---
         if table and not exhibit_placed:
             box = dict(content)
+            link_ph = None
             if bullets and groups["body"]:
                 brec = groups["body"][0]
                 if len(groups["body"]) >= 2:
@@ -1433,9 +1547,9 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
                                                "available_pt": fit["estimate"]["available_pt"]}
                     ph2 = groups["body"][1]["shape"]
                     box = {"left": ph2.left, "top": ph2.top, "width": ph2.width, "height": ph2.height}
+                    link_ph = ph2
                     _remove_shape(ph2)
                     groups["body"] = []
-                    add_change("placeholder_fallback", {"role": "table", "reason": "table drawn in second content placeholder geometry"})
                 else:
                     ph = brec["shape"]
                     left_rect, right_rect = _split_columns(content, 0.36, 0.22)
@@ -1456,10 +1570,19 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
                 brec = groups["body"][0]
                 ph = brec["shape"]
                 box = {"left": ph.left, "top": ph.top, "width": ph.width, "height": ph.height}
+                link_ph = ph
                 _remove_shape(ph)
                 groups["body"] = groups["body"][1:]
-                add_change("placeholder_fallback", {"role": "table", "reason": "table placed in content placeholder geometry"})
             gf, tinfo = _add_table(slide, box, table, theme, latin_path, ea_path)
+            if gf is not None:
+                linked_idx = _link_graphic_frame_to_placeholder(gf, link_ph) if link_ph is not None else None
+                if linked_idx is not None:
+                    tinfo["placeholder"] = True
+                    tinfo["placeholder_idx"] = linked_idx
+                    add_change("placeholder_linked_exhibit", {"role": "table", "placeholder_idx": linked_idx})
+                elif link_ph is not None:
+                    add_change("placeholder_fallback", {"role": "table", "reason": "table placed in content placeholder geometry"})
+                _set_alt_text(gf, table.get("alt") or ("Table" + (": " + table.get("caption") if table.get("caption") else "")))
             rec["fills"]["table"] = tinfo
             if tinfo.get("overflow"):
                 rec["warnings"].append(f"table may overflow at floor font {tinfo.get('font_size_pt')}pt")
@@ -1469,6 +1592,7 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
         # --- chart ---
         if chart and not exhibit_placed:
             box = dict(content)
+            link_ph = None
             if bullets and groups["body"]:
                 brec = groups["body"][0]
                 if len(groups["body"]) >= 2:
@@ -1478,9 +1602,9 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
                                                "available_pt": fit["estimate"]["available_pt"]}
                     ph2 = groups["body"][1]["shape"]
                     box = {"left": ph2.left, "top": ph2.top, "width": ph2.width, "height": ph2.height}
+                    link_ph = ph2
                     _remove_shape(ph2)
                     groups["body"] = []
-                    add_change("placeholder_fallback", {"role": "chart", "reason": "chart drawn in second content placeholder geometry"})
                 else:
                     ph = brec["shape"]
                     left_rect, right_rect = _split_columns(content, 0.36, 0.22)
@@ -1501,11 +1625,19 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
                 brec = groups["body"][0]
                 ph = brec["shape"]
                 box = {"left": ph.left, "top": ph.top, "width": ph.width, "height": ph.height}
+                link_ph = ph
                 _remove_shape(ph)
                 groups["body"] = groups["body"][1:]
-                add_change("placeholder_fallback", {"role": "chart", "reason": "chart placed in content placeholder geometry"})
             try:
                 gf, cinfo = _add_chart(slide, box, chart, theme, latin_path, ea_path)
+                linked_idx = _link_graphic_frame_to_placeholder(gf, link_ph) if link_ph is not None else None
+                if linked_idx is not None:
+                    cinfo["placeholder"] = True
+                    cinfo["placeholder_idx"] = linked_idx
+                    add_change("placeholder_linked_exhibit", {"role": "chart", "placeholder_idx": linked_idx})
+                elif link_ph is not None:
+                    add_change("placeholder_fallback", {"role": "chart", "reason": "chart placed in content placeholder geometry"})
+                _set_alt_text(gf, chart.get("alt") or ("Chart" + (": " + (chart.get("title") or chart.get("caption")) if (chart.get("title") or chart.get("caption")) else "")))
                 rec["fills"]["chart"] = cinfo
                 add_change("chart", cinfo)
             except Exception as e:
@@ -1624,6 +1756,7 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
         "theme_fonts_resolved": font_names,
         "font_paths": {"latin": latin_path, "ea": ea_path},
         "plan_warnings": warns,
+        "plan_validation": {"ok": vrep["ok"], "errors": vrep["errors"], "warnings": vrep["warnings"], "stats": vrep["stats"]},
         "slides": slides_report,
         "footer_page_numbers": footer_log,
         "change_count": len(change_log),
@@ -1632,6 +1765,7 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
         "summary": {
             "placeholder_linked_fills": sum(1 for s in slides_report for k, v in s["fills"].items()
                                             if isinstance(v, dict) and v.get("placeholder")),
+            "placeholder_linked_exhibits": sum(1 for c in change_log if c["kind"] == "placeholder_linked_exhibit"),
             "fallbacks": sum(1 for c in change_log if c["kind"] == "placeholder_fallback"),
             "overflows": sum(1 for s in slides_report for w in s["warnings"] if "overflow" in w.lower()),
             "warnings": sum(len(s["warnings"]) for s in slides_report) + len(warns),
@@ -1683,7 +1817,7 @@ def _shape_insets_pt_simple(shape):
     return ins
 
 
-def _resolved_run_size_pt(run, para, shape, default_pt=18.0):
+def _resolved_run_size_pt(run, para, shape, default_pt=18.0):  # noqa: F811
     if run.font.size is not None:
         return float(run.font.size.pt)
     try:
@@ -1699,6 +1833,98 @@ def _resolved_run_size_pt(run, para, shape, default_pt=18.0):
 
 def _set_run_size(run, pt):
     run.font.size = Pt(pt)
+
+
+def _table_cell_size(cell, para, default_pt):
+    sizes = []
+    for p in cell.text_frame.paragraphs:
+        for r in p.runs:
+            if r.text.strip() and r.font.size is not None:
+                sizes.append(float(r.font.size.pt))
+            elif r.text.strip():
+                try:
+                    pPr = p._p.pPr
+                    if pPr is not None:
+                        dr = pPr.find(qn("a:defRPr"))
+                        if dr is not None and dr.get("sz"):
+                            sizes.append(float(dr.get("sz")) / 100.0)
+                except Exception:
+                    pass
+    return max(sizes) if sizes else default_pt
+
+
+def _table_measure(tbl, size_map, latin_path, ea_path):
+    """Estimate required total height (pt) of a table given per-cell font sizes."""
+    row_heights = []
+    for ri, row in enumerate(tbl.rows):
+        need = 0.0
+        for ci, cell in enumerate(row.cells):
+            fs = size_map.get((ri, ci), 12.0)
+            col_w_pt = tbl.columns[ci].width / 12700.0 if ci < len(tbl.columns) else 120.0
+            avail_w = max(12.0, col_w_pt - 14.4)
+            lines = textfit.wrap_text(cell.text or "", avail_w, fs, latin_path, ea_path, bold=(ri == 0))
+            lh = textfit.line_height_pt(fs, latin_path, ea_path)
+            need = max(need, len(lines) * lh + 8.0)
+        row_heights.append(max(0.30 * 72.0, need))
+    return row_heights
+
+
+def _fix_table_inplace(gf, slide_height, latin_path, ea_path, floor=10.0):
+    """Fit a native table inside the slide: grow rows if space allows, else shrink fonts."""
+    out = {"changes": [], "warnings": []}
+    try:
+        tbl = gf.table
+        n_rows, n_cols = len(tbl.rows), len(tbl.columns)
+    except Exception:
+        return out
+    cur = {}
+    for ri, row in enumerate(tbl.rows):
+        for ci, cell in enumerate(row.cells):
+            cur[(ri, ci)] = _table_cell_size(cell, None, 14.0 if ri == 0 else 12.0)
+    max_h_pt = max(36.0, (slide_height - gf.top) / 12700.0 - 0.15 * 72.0)
+    req = sum(_table_measure(tbl, cur, latin_path, ea_path))
+    cur_h_pt = gf.height / 12700.0
+    if req <= max_h_pt:
+        if req > cur_h_pt * 1.02:
+            new_rows = _table_measure(tbl, cur, latin_path, ea_path)
+            for ri, h in enumerate(new_rows):
+                tbl.rows[ri].height = int(max(h, tbl.rows[ri].height / 12700.0) * 12700)
+            gf.height = int(sum(r.height / 12700.0 for r in tbl.rows) * 12700)
+            out["changes"].append({"kind": "resize_table_rows", "shape": gf.name,
+                                   "from_height_in": round(cur_h_pt / 72.0, 3),
+                                   "to_height_in": round(gf.height / 914400.0, 3)})
+        return out
+    # shrink font ladder
+    max_cur = max(cur.values()) or 12.0
+    chosen = None
+    f = 1.0
+    while f >= max(0.55, floor / max_cur) - 1e-6:
+        sizes = {k: max(floor, float(int(round(v * f)))) for k, v in cur.items()}
+        rh = _table_measure(tbl, sizes, latin_path, ea_path)
+        chosen = (f, sizes, rh)
+        if sum(rh) <= max_h_pt:
+            break
+        f -= 0.05
+    f, sizes, rh = chosen
+    for ri, row in enumerate(tbl.rows):
+        for ci, cell in enumerate(row.cells):
+            fs = sizes.get((ri, ci))
+            if not fs:
+                continue
+            for p in cell.text_frame.paragraphs:
+                for r in p.runs:
+                    if r.text.strip():
+                        r.font.size = Pt(fs)
+        row.height = int(max(row.height / 12700.0, rh[ri]) * 12700)
+    gf.height = int(min(max_h_pt, sum(r.height / 12700.0 for r in tbl.rows)) * 12700)
+    fits = sum(rh) <= max_h_pt + 0.5
+    out["changes"].append({"kind": "shrink_table_to_fit", "shape": gf.name,
+                           "scale": round(f, 2), "min_font_pt": round(min(sizes.values()), 1),
+                           "row_heights_in": [round(r.height / 914400.0, 3) for r in tbl.rows],
+                           "overflow_after": not fits})
+    if not fits:
+        out["warnings"].append(f"table {gf.name!r} still overflows at {floor:.0f}pt floor")
+    return out
 
 
 def _restore_placeholder_xfrm(ph):
@@ -1759,6 +1985,7 @@ def inplace_fix(deck_path: str, out_path: str, template_path: str | None, plan_p
     plan = read_json(plan_path) if plan_path else None
     plan_slides = (plan or {}).get("slides") or []
     changes = []
+    title_records = []  # deck-wide, grouped by layout after all slides are processed
     report_slides = []
     sw, sh = prs.slide_width, prs.slide_height
     for si, slide in enumerate(prs.slides, start=1):
@@ -1840,6 +2067,9 @@ def inplace_fix(deck_path: str, out_path: str, template_path: str | None, plan_p
                 continue
             ins = _shape_insets_pt_simple(shape)
             box_w_pt, box_h_pt = emu_to_pt(shape.width), emu_to_pt(shape.height)
+            if is_title:
+                title_records.append({"shape": shape, "layout": layout.name, "size": max_size, "slide": si,
+                                      "box_w": box_w_pt, "box_h": box_h_pt, "ins": ins})
             est = textfit.estimate_paragraphs(paras_spec, box_w_pt, box_h_pt, ins, latin_path, ea_path)
             is_caption = bool(re.match(
                 r"^\s*(Extended\s+Data\s+Fig(?:ure)?\.?|Supplementary\s+Fig(?:ure)?\.?|Figure|Fig\.?|Table|Tab\.?|图|表)\b",
@@ -1954,6 +2184,16 @@ def inplace_fix(deck_path: str, out_path: str, template_path: str | None, plan_p
                                                 "distortion_before": round(err, 4)})
             except Exception as e:
                 srec["warnings"].append(f"picture aspect check failed for {shape.name}: {e}")
+        # 5b) native tables: row-height growth or font compaction to avoid slide overflow
+        for shape in list(slide.shapes):
+            try:
+                if not shape.has_table:
+                    continue
+            except Exception:
+                continue
+            tr = _fix_table_inplace(shape, sh, latin_path, ea_path)
+            srec["changes"] += tr["changes"]
+            srec["warnings"] += tr["warnings"]
         # 6) notes from plan if provided
         if si - 1 < len(plan_slides):
             ps = plan_slides[si - 1]
@@ -1963,6 +2203,40 @@ def inplace_fix(deck_path: str, out_path: str, template_path: str | None, plan_p
                 srec["changes"].append({"kind": "set_notes", "chars": len(notes_text)})
         changes += [{"slide": si, **c} for c in srec["changes"]]
         report_slides.append(srec)
+    # 6b) title size consistency across slides sharing the same layout (outliers > 6pt pulled to the mode)
+    if len(title_records) >= 2:
+        by_layout = {}
+        for tr in title_records:
+            by_layout.setdefault(tr["layout"], []).append(tr)
+        for lname, recs in by_layout.items():
+            if len(recs) < 2:
+                continue
+            sizes = [round(r["size"]) for r in recs]
+            mode = max(set(sizes), key=sizes.count)
+            for tr in recs:
+                if abs(tr["size"] - mode) <= 6:
+                    continue
+                tf = tr["shape"].text_frame
+                paras = []
+                for para in tf.paragraphs:
+                    txt = "".join(r.text for r in para.runs) or para.text or ""
+                    if txt.strip():
+                        paras.append({"text": txt, "level": int(para.level or 0), "size_pt": float(mode)})
+                if not paras:
+                    continue
+                e2 = textfit.estimate_paragraphs(paras, tr["box_w"], tr["box_h"], tr["ins"], latin_path, ea_path)
+                if e2["overflow_ratio"] <= 1.0:
+                    for para in tf.paragraphs:
+                        for run in para.runs:
+                            if run.text.strip():
+                                run.font.size = Pt(mode)
+                    rec = {"kind": "normalize_title_size", "shape": tr["shape"].name,
+                           "layout": lname, "from_pt": round(tr["size"], 1), "to_pt": mode}
+                    changes.append({"slide": tr["slide"], **rec})
+                    report_slides[tr["slide"] - 1]["changes"].append(rec)
+                else:
+                    report_slides[tr["slide"] - 1]["warnings"].append(
+                        f"title {tr['shape'].name!r} is {tr['size']:.0f}pt vs mode {mode}pt but cannot be resized without overflow")
     # 7) ensure footer/page numbers exist on non-cover slides
     meta = (plan or {}).get("meta") or {}
     pagenums = meta.get("page_numbers", True)

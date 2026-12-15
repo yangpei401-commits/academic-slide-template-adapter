@@ -19,7 +19,7 @@ Reports Python version, `python-pptx` version, discovered binaries (`office-rend
 ## `inspect-template`
 
 ```bash
-deckctl.py inspect-template <template.pptx|potx> --out WORK_DIR [--work DIR]
+deckctl.py inspect-template <template.pptx|potx> --out WORK_DIR [--brief] [--work DIR]
 ```
 
 Writes `template_report.json` and `template_report.md`:
@@ -30,7 +30,7 @@ Writes `template_report.json` and `template_report.md`:
 - layouts: name, type, non-latent placeholders with `idx`, type, geometry (in), inherited-from-master flag, default sizes, latent footer/slide-number geometry, non-placeholder decoration count
 - existing slides in the template (preview text), notes master presence
 
-Works without `python-pptx` (raw OOXML via `zipfile` + `lxml`).
+Always writes `template_brief.md` and `template_brief.json` (compact layout cheat-sheet: names, types, `idx:type@x,y,w,h`, theme fonts/colors). `--brief` prints only that compact view instead of the full `layouts_summary`, saving output tokens. Works without `python-pptx` (raw OOXML via `zipfile` + `lxml`).
 
 ## `extract-source`
 
@@ -41,20 +41,30 @@ deckctl.py extract-source <input_dir> --out WORK_DIR/source [--no-render] [--wor
 Walks `input_dir` (recursively) and writes:
 
 - `source_text.md` — extracted text with `<!-- page: N -->` markers per PDF page
-- `source_manifest.json` — files with sha256; documents (pages, chars, extraction method, first-page head, DOI/arXiv hints); captions (`figures`, `tables`: page, kind, number, text); images; page renders; candidate templates/decks; warnings
+- `source_manifest.json` — files with sha256; documents (pages, chars, extraction method, first-page head, DOI/arXiv hints); captions (`figures`, `tables`: page, kind, number, text, `image_candidates`); `figure_assets` (caption-guided page crops at ~220 DPI via PyMuPDF, with page/bbox/px, plus embedded-image candidates); images; page renders; candidate templates/decks; warnings
 - `source_manifest.md` — human summary
-- `assets/` — embedded images extracted with `pdfimages -png` (when available)
-- `pages/` — rendered PDF pages (`pdftoppm -png -r 110`) for pages with captions/images
+- `assets/` — embedded images (`pdfimages -png` when available; PyMuPDF fallback when `pdfimages` is missing) and `crop_pXX_figureN.png` caption-guided crops
+- `pages/` — rendered PDF pages (`pdftoppm -png -r 110`, or PyMuPDF 200 DPI fallback) for pages with captions/images
 
 PDF text: `pdftotext -layout` → PyMuPDF → pypdf. `.md/.txt/.docx` are supported; images inventoried; `.pptx/.potx` classified as template vs starting deck (by filename/extension, not parsed here). Captions match `Figure/Fig./Table/图/表 + number`.
 
 ## `extract-deck`
 
 ```bash
-deckctl.py extract-deck <starting_deck.pptx> --out WORK_DIR/starting [--work DIR]
+deckctl.py extract-deck <starting_deck.pptx> --out WORK_DIR/starting [--render] [--work DIR]
 ```
 
 Requires `python-pptx`. Writes `starting_deck.json`, `starting_plan_skeleton.json`, `starting_deck.md`, and `assets/` (pictures). Extracts per slide: layout name, shape list (text paragraphs with levels/font sizes, tables, charts with categories/series, picture files with px/crop), notes, and a best-effort plan skeleton with `_needs_review: true`.
+
+Detects complex constructs per shape (`group`, `connector`, `smartart`, `ole_object`, `custom_geometry`) and records `complex_shapes` + `complex_shape_count` in `starting_deck.json`. With `--render`, renders the starting deck through the normal render pipeline (`starting_deck.pdf`, `starting_pages/slide-XX.png`), stores `rendered` status in the report and adds `page_render` / `_page_render` to slides and skeleton for controlled image fallback.
+
+## `validate-plan`
+
+```bash
+deckctl.py validate-plan PLAN.json [--template TEMPLATE.pptx] [--template-report REPORT.json] [--out DIR] [--json] [--work DIR]
+```
+
+Pre-flight structural validation without extra dependencies: JSON object, non-empty slides, required/typed fields, kinds (unknown kinds warn), bullets/columns/table/chart/metrics shapes, chart types and series values, scatter x-values, figure path existence (relative to the plan file), figure mode/focal/crop ranges, layout_name existence when `--template` is given, `slide_count_target` vs slide count, evidence anchors/quotes, derived_numbers, timing_s. Prints `ERROR`/`WARNING` lines + summary; with `--out` writes `plan_validation.json`; with `--json` prints the full report; exits 1 if there are errors. `build` runs the same validator internally and refuses to start when errors exist; its report stores `plan_validation`.
 
 ## `build`
 
@@ -62,7 +72,9 @@ Requires `python-pptx`. Writes `starting_deck.json`, `starting_plan_skeleton.jso
 deckctl.py build PLAN.json --template TEMPLATE.pptx --out WORK_DIR/deck.pptx --work WORK_DIR [--keep-template-slides]
 ```
 
-By default removes sample slides that already exist in the template (logged as `removed_template_slides`), then adds one slide per plan entry from a template layout. Writes `build_report.json/.md` and appends `change_log.jsonl`. Reports per slide: layout choice/score/candidates, placeholder fills (idx, base/chosen font size, overflow estimates), figures (mode, placeholder linked, px, box), tables, metrics, notes, removed empty placeholders, warnings, and summary counts.
+By default removes sample slides that already exist in the template (logged as `removed_template_slides`), then adds one slide per plan entry from a template layout. Writes `build_report.json/.md` and appends `change_log.jsonl`. Reports per slide: layout choice/score/candidates, placeholder fills (idx, base/chosen font size, overflow estimates), figures (mode, placeholder linked, px, box), tables, metrics, notes, removed empty placeholders, warnings, and summary counts (including `placeholder_linked_exhibits`).
+
+Native tables/charts built into a content placeholder are **placeholder-linked**: the graphicFrame receives `<p:ph idx=...>` and takes over the placeholder's name, so it inherits from the layout; change log records `placeholder_linked_exhibit`. Alt text from `alt` (or generated from the caption) is written to `descr` on pictures, tables and charts. Theme scheme colors are used for table header text (`lt1`/`dk1` chosen by contrast), metric values (`accent1`/`dk2`) and labels (`tx1`).
 
 ## `inplace`
 
@@ -70,7 +82,7 @@ By default removes sample slides that already exist in the template (logged as `
 deckctl.py inplace STARTING_DECK.pptx --out WORK_DIR/deck.pptx [--template TEMPLATE.pptx] [--plan PLAN.json] --work WORK_DIR
 ```
 
-Conservative fixes on a deck that already uses the target template: restore explicit placeholder geometry drift, clamp shapes into the slide, remove empty placeholders, replace missing fonts with theme fonts, grow unreadably small text / shrink overflowing text along a ladder, expand non-placeholder textboxes if slide space allows, fix stretched non-placeholder pictures, attach notes from the plan, add missing slide numbers/footer. Logs every change in `build_report.json` and `change_log.jsonl`.
+Conservative fixes on a deck that already uses the target template: restore explicit placeholder geometry drift, clamp shapes into the slide, remove empty placeholders, replace missing fonts with theme fonts, grow unreadably small text / shrink overflowing text along a ladder, expand non-placeholder textboxes if slide space allows, normalize title-size outliers across slides sharing a layout (>6 pt from the layout mode), fix squeezed native tables (grow row heights or shrink fonts down to a 10 pt floor), fix stretched non-placeholder pictures, attach notes from the plan, add missing slide numbers/footer. Logs every change in `build_report.json` and `change_log.jsonl`.
 
 ## `audit`
 
@@ -78,7 +90,7 @@ Conservative fixes on a deck that already uses the target template: restore expl
 deckctl.py audit WORK_DIR/deck.pptx [--template TEMPLATE] [--plan PLAN.json] [--source-manifest MANIFEST] --work WORK_DIR
 ```
 
-Writes `audit_report.json/.md`. Independent from the builder (re-opens the PPTX). Checks: template slide size/theme/layout parts; placeholder linkage and geometry override; text fit with conservative metrics; font size floors per role (title/body/caption); contrast for explicit colors; missing explicit fonts; slide bounds; picture distortion (>1.5% fail), effective PPI (<72 fail, <100 warn), invalid crops; table height overflow and font floor; empty placeholder prompts; notes coverage; slide count vs `slide_count_target`; title-size outliers per layout; footer consistency; slide-number fields; evidence anchors (page bounds, figure/table labels against manifest captions, verbatim quotes); numeric tokens on slides vs source text; `derived_numbers` allowlist.
+Writes `audit_report.json/.md`. Independent from the builder (re-opens the PPTX). Checks: template slide size/theme/layout parts; placeholder linkage and geometry override for `p:sp`, `p:pic` **and `p:graphicFrame`** (tables/charts); text fit with conservative metrics; font size floors per role (title/body/caption); contrast for resolved colors (including scheme colors); missing explicit fonts; slide bounds; picture distortion (>1.5% fail), effective PPI (<72 fail, <100 warn), invalid crops; table height overflow and font floor; empty placeholder prompts; notes coverage; slide count vs `slide_count_target`; title-size outliers per layout; footer consistency; slide-number fields; partial shape overlaps (`shape_overlap`); title wrapping (`title_wraps`); caption proximity/alignment (`caption_detached`); glyph coverage of theme fonts via fontTools (`glyph_missing`); evidence anchors (page bounds, figure/table labels against manifest captions, label page mismatch → `evidence_page_mismatch` warn, NFKC/punctuation-normalized quotes scoped to the cited page when page markers exist); numeric tokens checked first on the cited page(s) then document-wide (`numeric_page_mismatch` vs `numeric_claims_unverified`); `derived_numbers` allowlist. Report summary includes `anchors_partial`, `anchors_page_mismatch`, `numeric_tokens_page_mismatch`, `numeric_scope`, `page_scoped_checks`, `source_pages_parsed`, `table_placeholder_linked`, `chart_placeholder_linked`, `text_overlap_warnings`, `glyph_check`.
 
 Overall: `pass` | `warn` | `fail`. Every issue has `level`, `code`, `message`, optional `slide`.
 
@@ -89,11 +101,11 @@ deckctl.py render WORK_DIR/deck.pptx --pdf-out WORK_DIR/deck.pdf --previews-dir 
     [--renderer-cmd "<cmd with {in} {out} {outdir}>"] [--dpi 110] [--resources-yaml PATH]
 ```
 
-Detects a PPTX→PDF renderer (`office-renderer` probed with common argument forms and its `--help`, `soffice`/`libreoffice --headless --convert-to pdf`, `unoconv`, `pptx2pdf`) or uses `--renderer-cmd`. `{in}`, `{out}`, `{outdir}` are substituted per token after quote-aware splitting (Windows paths safe).
+Detects a PPTX→PDF renderer (`office-renderer` probed with `--help`-derived flags/templates plus many common argument forms, `soffice`/`libreoffice --headless --convert-to pdf`, `unoconv`, `pptx2pdf`, `onlyoffice-converter`) or uses `--renderer-cmd` / the `PGDECK_RENDERER_CMD` environment variable. `{in}`, `{out}`, `{outdir}` are substituted per token after quote-aware splitting (Windows paths safe). Output is only accepted if it starts with `%PDF`; if a tool writes its PDF into `{outdir}`, that file is picked up and recorded.
 
 PDF→PNG: `pdftoppm -png -r DPI` → `pdftocairo` → PyMuPDF; files normalized to `previews/slide-01.png …`.
 
-Writes `render_report.json/.md`: status (`ok` | `warn` | `fail` | `failed` | `unavailable`), renderer and attempts, page count and match, previews, PDF fonts (`pdffonts`) with embedded flags, theme-font match / substitution hint, CJK font check, images per page vs deck pictures, per-slide text coverage (character multiset of alphanumerics+CJK), blank preview std, issues.
+Writes `render_report.json/.md`: status (`ok` | `warn` | `fail` | `failed` | `unavailable`), renderer and attempts, page count and match, previews, PDF fonts (`pdffonts` with PyMuPDF/pypdf fallback) with embedded flags, theme-font match / substitution hint, CJK font check, images per page (`pdfimages` with PyMuPDF/pypdf fallback) vs deck pictures, per-slide text coverage (character multiset of alphanumerics+CJK), blank preview std, issues, and summary source fields (`pdf_valid`, `renderer`, `pages_text_method`, `fonts_source`, `images_source`).
 
 ## `finalize`
 
@@ -107,7 +119,7 @@ Copies deliverables and writes:
 | File | Content |
 |---|---|
 | `deck.pptx`, `deck.pdf`, `previews/slide-XX.png` | editable deck, rendered PDF, previews |
-| `result.json` | status, case_id, deliverables, template compliance, evidence verification, render check, sources, uncertainty, limitations, change log **plus every `output_contract` key** (unknown fields preserved; placeholder-like values filled with standard fields; contract-specified paths copied) |
+| `result.json` | status, case_id, deliverables, template compliance, evidence verification, render check, sources, uncertainty, limitations, change log, `contract_fill` **plus every nested `output_contract` key** (unknown fields preserved; string `<placeholder>`/empty leaves filled recursively by semantic key mapping — `deck_path`, `artifacts.audit_report`, `checks.render_status`, `checks.slide_count_target`, etc.; unresolved placeholders listed in `contract_fill.unresolved`; contract-specified file paths copied, including nested lists/dicts and `<case_id>` tokens) |
 | `page_evidence_map.json/.md` | per-slide claim, layout, exhibits, evidence anchors with verification flags, uncertainty, audit issues |
 | `speaker_notes.md` | spoken script per slide with suggested timings summing to `duration_min` |
 | `template_report.*`, `audit_report.*`, `render_report.*`, `build_report.*`, `change_log.json`, `run_log.jsonl`, `source_manifest.*` | evidence for reproducibility |
@@ -120,7 +132,7 @@ Status logic: `success` = deck opens + audit has 0 fail + render status ok/warn 
 deckctl.py verify-output /app/output [--case /input/case.json]
 ```
 
-Checks `result.json` fields, `case_id`, all `output_contract` keys/items, deliverable files exist, PPTX opens and slide count matches, audit has no failures, preview files exist. Exits 1 on any failure. Warnings (non-ok render status, non-existent descriptive contract paths) are listed but do not fail.
+Checks `result.json` fields, `case_id`, all `output_contract` keys/items **recursively** (nested dict/list leaves), deliverable files exist, PPTX opens and slide count matches, audit has no failures, preview files exist, contract paths exist (with `<case_id>` substitution), and contract placeholders resolved. Exits 1 on any failure. Warnings (non-ok render status, non-existent descriptive contract paths, unresolved contract placeholders) are listed but do not fail.
 
 ## `verify-skill`
 
@@ -130,6 +142,14 @@ deckctl.py verify-skill /path/to/skill_package
 
 Validates the authoring package constraints: ≤ 50 files, ≤ 500 KB each, ≤ 2 MB total, text (UTF-8) only, no symlinks, `SKILL.md` with valid YAML `name`/`description`, referenced paths exist, `SUBMISSION.md` covers 好任务/好作品/好效果.
 
+## `selftest`
+
+```bash
+deckctl.py selftest --work DIR [--quick] [--keep]
+```
+
+Runs a fully synthetic end-to-end check inside `DIR`: generates a template, source with `<!-- page: N -->` markers and captions, figures, a 6-slide plan (cover/claim/figure/table/chart/two-column), nested dict and list `output_contract` cases, fault-injection deck and overlap fixture. Asserts validate-plan accept/reject, build slide count, placeholder-linked table/chart (including `p:ph` on `p:graphicFrame`), audit 0 fail, evidence/numeric page-scoping, mock render (matplotlib; skipped with `--quick` or when matplotlib is missing), nested/list contract fill + verify-output, fault detection, inplace changes and fixed-deck audit. Writes `selftest_report.json/.md` under `DIR`; exits 1 on any failed check. All fixtures are synthetic and local.
+
 ## `pipeline`
 
 ```bash
@@ -137,4 +157,4 @@ deckctl.py pipeline --input-dir /input [--template T] --plan /app/work/deck_plan
     --work-dir /app/work --out-dir /app/output [--renderer-cmd "..."] [--skip-extract]
 ```
 
-Runs extract-source (if needed) → inspect-template (uses `--template`, `case.json` template field, or the first candidate) → build → audit → render → finalize → verify-output. Returns one summary JSON. Convenient after the plan is written or for re-running the whole chain after edits.
+Runs extract-source (if needed) → inspect-template (uses `--template`, `case.json` template field, or the first candidate; also writes `template_brief.md`) → build → audit → render → finalize → verify-output. Returns one summary JSON including `contract_unresolved`. Convenient after the plan is written or for re-running the whole chain after edits.

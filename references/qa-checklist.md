@@ -9,8 +9,11 @@
 | `layout_name_not_in_template` | warn | Layout name missing from template report | verify template identity |
 | `theme_color_diff` | warn | Deck theme colors differ from template | do not edit theme; rebuild from template |
 | `placeholder_idx_not_in_layout` | warn | Placeholder idx/type not present on the layout | rebuild; placeholder may be orphaned |
-| `placeholder_geometry_override` | warn | Placeholder has explicit xfrm deviating from layout > 0.02 in | remove explicit xfrm (`inplace` does this) |
+| `placeholder_geometry_override` | warn | Placeholder has explicit xfrm deviating from layout > 0.02 in (sp/pic/graphicFrame) | remove explicit xfrm (`inplace` does this) |
 | `shape_out_of_bounds` | fail | Shape extends outside the slide | move/resize/shorten; `inplace` clamps |
+| `shape_overlap` | warn | Two substantive shapes (text/picture/table/chart) partially overlap > 12% of the smaller shape (full containment such as text-on-card is allowed) | shorten text, move shapes, change layout, rebuild |
+| `title_wraps` | warn | Title wraps to ≥ 2 lines at its chosen size | shorten the title (one-line takeaway) or use a layout with a wider title |
+| `caption_detached` | warn | Caption textbox misaligned horizontally (< 20% width overlap) or > 0.55 in from its exhibit (layout caption placeholders allow 1.6 in) | keep caption in the layout's caption placeholder or directly under the figure/table/chart |
 | `empty_placeholder_prompt` | fail | "Click to add text"/"单击此处"/Lorem remains | remove empty placeholder (builder does) or fill it |
 | `title_too_small` | fail | Title font < 20 pt | shorten title or use a layout with more title space |
 | `body_too_small` | fail | Body font < 11 pt | shorten text; never shrink to unreadable |
@@ -26,9 +29,12 @@
 | `table_overflow` | fail | Estimated table height exceeds space to slide bottom | fewer rows/cols, smaller font (≥10 pt), shorter labels |
 | `table_font_small` | warn | Table font < 10 pt | trim table |
 | `notes_missing` | fail / warn | Notes planned but absent / content slide lacks notes | add `notes` in plan and rebuild |
-| `evidence_unverified` | fail | Anchor page out of range, figure/table label not in captions (or wrong page), quote not found | correct anchor from `source_manifest.json`/`source_text.md`; never fabricate |
-| `evidence_partial` | warn | Anchor unverifiable because caption index unavailable | add page/quote or accept as warning with limitation note |
-| `numeric_claims_unverified` | warn | Number(s) not found in source text | verify/correct; declare derived numbers in `derived_numbers` |
+| `evidence_unverified` | fail | Anchor page out of range, figure/table label not in captions, or quote not found anywhere in the source | correct anchor from `source_manifest.json`/`source_text.md`; never fabricate |
+| `evidence_page_mismatch` | warn | Label/quote exists in the document but not on the cited page (anchor stays verified, marked `partial`, `page_match=false`) | correct the page number in the anchor |
+| `evidence_partial` | warn | Anchor has notes without hard failure (e.g. caption index unavailable) | add page/quote or accept as warning with limitation note |
+| `numeric_claims_unverified` | warn | Number(s) not found anywhere in source text | verify/correct; declare derived numbers in `derived_numbers` |
+| `numeric_page_mismatch` | warn | Number(s) not on the cited page(s) but present elsewhere in the document (`scoped_out`) | correct the page anchor or move the number to the slide that cites its page |
+| `glyph_missing` | warn | Non-ASCII character(s) in slide text missing from theme font cmap (fontTools check) | replace unsupported symbols or use a theme/CJK font that covers them; record limitation if unfixable |
 | `slide_count_mismatch` | fail | Slides ≠ `slide_count_target` | add/merge slides in the plan to hit the fixed target |
 | `title_size_outliers` | warn | Within one layout, a title differs > 6 pt from the layout mode | shorten the outlier title or accept as responsive fit |
 | `footer_inconsistent` | warn | Different footer texts across slides | set a single `meta.footer` |
@@ -39,11 +45,11 @@
 
 | Code | Level | Meaning | Fix |
 |---|---|---|---|
-| `renderer_unavailable` | warn (status `unavailable`) | No PPTX→PDF renderer found | read `environment/resources.yaml`, discover `office-renderer` usage, use `--renderer-cmd` |
-| `pdf_export_failed` | fail (status `failed`) | Renderer ran but produced no PDF | inspect `attempts[].stderr`, try another renderer form/`--renderer-cmd` |
+| `renderer_unavailable` | warn (status `unavailable`) | No PPTX→PDF renderer found | read `environment/resources.yaml`, discover `office-renderer` usage, use `--renderer-cmd` or `PGDECK_RENDERER_CMD` |
+| `pdf_export_failed` | fail (status `failed`) | Renderer ran but produced no valid `%PDF` | inspect `attempts[].stderr`, try another renderer form/`--renderer-cmd`; check the help-derived flags |
 | `page_count_mismatch` | fail | PDF pages ≠ deck slides | re-export; check renderer did not drop hidden/empty slides |
 | `png_preview_failed` | warn | PDF exists, PNG conversion failed | use the runtime pdf-render-tool / PyMuPDF, or inspect PDF directly |
-| `pdf_fonts_not_embedded` | warn | `pdffonts` shows non-embedded fonts | convert with the runtime office renderer that embeds fonts; record limitation |
+| `pdf_fonts_not_embedded` | warn | `pdffonts` (or fallback) shows non-embedded fonts | convert with the runtime office renderer that embeds fonts; record limitation |
 | `font_substitution_suspected` | warn | Theme font names not seen in PDF font list | check if a metric-compatible substitute is used; record in limitations |
 | `cjk_font_missing_in_pdf` | fail | CJK text present but no CJK-capable/Unicode font in PDF | install/use a CJK font (theme ea font) in the renderer environment |
 | `pdf_text_mismatch` | fail | Slide text coverage < 0.65 | text lost/overflowed/clipped in export; fix deck and re-render |
@@ -55,17 +61,17 @@
 ## 3. Manual visual check (use the image viewer on 2–4 previews)
 
 - [ ] Cover: title/subtitle/author readable, not clipped, template branding visible.
-- [ ] Content slide: title fits one or two lines, bullets do not touch footer, no overlap with images.
-- [ ] Figure slide: image undistorted, axes/legend legible, caption + source visible.
+- [ ] Content slide: title fits one or two lines, bullets do not touch footer, no overlap with images or cards.
+- [ ] Figure slide: image undistorted, axes/legend legible, caption + source visible and adjacent to the figure.
 - [ ] Table/chart slide: header readable, no row spilling past the bottom, caption visible.
 - [ ] Footer and page number consistent, not overlapping content.
-- [ ] Chinese/English glyphs render (no boxes/tofu).
+- [ ] Chinese/English glyphs render (no boxes/tofu); special symbols (arrows, ≥, ×, µ) are visible.
 - [ ] Notes exist and match the slide's claim.
 
 ## 4. `verify-output` checklist (must be `ok: true`)
 
 - [ ] `result.json` exists, `case_id` present, `status` valid.
-- [ ] All `output_contract` keys/items satisfied; contract-specified files exist.
+- [ ] All `output_contract` keys/items satisfied **recursively** (nested dict/list leaves); `contract_fill.unresolved` empty; contract-specified files exist (including `<case_id>` tokens).
 - [ ] `deck.pptx` exists, opens, slide count equals `result.slide_count`.
 - [ ] `deck.pdf` and `previews/*.png` exist when render succeeded.
 - [ ] `page_evidence_map.*`, `speaker_notes.md`, `template/audit/render` reports present.

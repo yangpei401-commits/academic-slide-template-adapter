@@ -17,6 +17,42 @@ except Exception:  # pragma: no cover
 
 SCALE = 4
 _FONT_CACHE = {}
+_FAMILY_CACHE = {}
+_FILENAME_HINTS = {
+    "msyhbd": "Microsoft YaHei", "msyh": "Microsoft YaHei", "msyhl": "Microsoft YaHei Light",
+    "simsun": "SimSun", "nsimsun": "NSimSun", "simhei": "SimHei", "simkai": "KaiTi", "simfang": "FangSong",
+    "dengb": "DengXian", "deng": "DengXian", "arialbd": "Arial", "ariali": "Arial", "arial": "Arial",
+    "timesbd": "Times New Roman", "timesi": "Times New Roman", "times": "Times New Roman",
+    "calibrib": "Calibri", "calibri": "Calibri", "cambria": "Cambria", "consola": "Consolas",
+    "segoeui": "Segoe UI", "georgia": "Georgia", "verdana": "Verdana", "tahoma": "Tahoma",
+}
+
+
+def _hint_family(path: str) -> str:
+    stem = re.sub(r"[^a-z0-9]+", "", os.path.splitext(os.path.basename(path))[0].lower())
+    for k in sorted(_FILENAME_HINTS, key=len, reverse=True):
+        if stem == k or stem.startswith(k):
+            return _FILENAME_HINTS[k]
+    return ""
+
+
+def _read_font_family(path: str) -> str:
+    """Resolve a font file's family name (filename hints first, then fontTools name table)."""
+    if not path:
+        return ""
+    if path in _FAMILY_CACHE:
+        return _FAMILY_CACHE[path]
+    fam = _hint_family(path)
+    if not fam:
+        try:
+            from fontTools.ttLib import TTFont  # type: ignore
+            f = TTFont(path, fontNumber=0, lazy=True)
+            fam = f["name"].getDebugName(1) or ""
+            f.close()
+        except Exception:
+            fam = ""
+    _FAMILY_CACHE[path] = fam
+    return fam
 
 
 def is_cjk(ch: str) -> bool:
@@ -54,7 +90,9 @@ class FontIndex:
 
     def _add(self, path, family=None):
         stem = os.path.splitext(os.path.basename(path))[0]
-        self.entries.append({"path": path, "stem": _norm_name(stem), "family": _norm_name(family or stem)})
+        hint = family or _hint_family(path)
+        self.entries.append({"path": path, "stem": _norm_name(stem), "family": _norm_name(hint or stem),
+                             "family_parsed": bool(hint)})
 
     def build(self, max_fonts=3000):
         if self._built:
@@ -88,6 +126,22 @@ class FontIndex:
                         if len(self.entries) >= max_fonts:
                             return self
         return self
+
+    def _fc_match(self, name, bold=False):
+        """Ask fontconfig for an exact family match (Linux runtime with many fonts)."""
+        if not getattr(self, "use_fc_list", True):
+            return None
+        try:
+            import subprocess
+            pattern = f"{name}:style={'Bold' if bold else 'Regular'}"
+            p = subprocess.run(["fc-match", "-f", "%{file}", pattern], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8)
+            if p.returncode == 0:
+                path = p.stdout.decode("utf-8", "replace").strip()
+                if path and os.path.exists(path) and path.lower().endswith((".ttf", ".otf", ".ttc")):
+                    return path
+        except Exception:
+            pass
+        return None
 
     def find(self, names, bold=False):
         """Return best matching font path for candidate family names (ordered)."""
@@ -123,6 +177,27 @@ class FontIndex:
                     best_score, best = score, e["path"]
             if best:
                 return best
+            # family names unknown from filenames (e.g. Linux fonts without fc-list): parse lazily
+            tried = 0
+            for e in self.entries:
+                if e.get("family_parsed"):
+                    continue
+                tried += 1
+                if tried > 800:
+                    break
+                fam = _read_font_family(e["path"])
+                if fam:
+                    e["family"] = _norm_name(fam)
+                    e["family_parsed"] = True
+                    if nn in e["family"]:
+                        best = e["path"]
+                        break
+            if best:
+                return best
+            fc = self._fc_match(name, bold=bold)
+            if fc:
+                self._add(fc, family=name)
+                return fc
         return None
 
     def has_family(self, name):
@@ -345,6 +420,47 @@ def estimate_paragraphs(paras, box_width_pt, box_height_pt, insets=None, latin_p
         "details": details,
         "insets_pt": ins,
     }
+
+
+_GLYPH_CACHE = {}
+
+
+def glyph_coverage(text: str, font_paths: list[str | None]):
+    """Check which non-ASCII characters are missing from the given font file(s).
+
+    Uses fontTools when available. Returns {"checked": bool, "missing": [chars], "reason": str|None}.
+    Characters present in ANY of the supplied fonts count as covered.
+    """
+    chars = sorted({ch for ch in (text or "") if ord(ch) > 127 and not ch.isspace()})
+    if not chars:
+        return {"checked": True, "missing": [], "reason": None}
+    paths = [p for p in (font_paths or []) if p]
+    if not paths:
+        return {"checked": False, "missing": [], "reason": "no font files available"}
+    try:
+        from fontTools.ttLib import TTFont  # type: ignore
+    except Exception:
+        return {"checked": False, "missing": [], "reason": "fontTools not installed"}
+    covered = set()
+    used = []
+    for p in paths:
+        if p in _GLYPH_CACHE:
+            cm = _GLYPH_CACHE[p]
+        else:
+            try:
+                f = TTFont(p, fontNumber=0, lazy=True)
+                cm = set((f.getBestCmap() or {}).keys())
+                f.close()
+            except Exception:
+                cm = set()
+            _GLYPH_CACHE[p] = cm
+        if cm:
+            used.append(p)
+            covered |= cm
+    if not covered:
+        return {"checked": False, "missing": [], "reason": "could not read font cmap"}
+    missing = [ch for ch in chars if ord(ch) not in covered]
+    return {"checked": True, "missing": missing, "reason": None, "fonts_checked": used}
 
 
 def fit_ladder(base_pt: float, floor_pt: float, factor: float = 0.92, min_step: float = 1.0):

@@ -1,6 +1,6 @@
-# `deck_plan.json` schema (v1.0)
+# `deck_plan.json` schema (v1.1)
 
-The plan is the only hand-authored input to `build`. It is a JSON object; paths inside resolve relative to the plan file's directory (or are absolute). See `templates/deck_plan.schema.json` for the machine-readable schema and `templates/example_plan.json` for an illustrative skeleton.
+The plan is the only hand-authored input to `build`. It is a JSON object; paths inside resolve relative to the plan file's directory (or are absolute). See `templates/deck_plan.schema.json` for the machine-readable schema and `templates/example_plan.json` for an illustrative skeleton. Validate it before building with `deckctl.py validate-plan` (see below); `build` runs the same checks and refuses to start on errors.
 
 ## Top level
 
@@ -62,9 +62,9 @@ The plan is the only hand-authored input to `build`. It is a JSON object; paths 
 | `mode` | `"cover"` or `"contain"` | `"cover"` when using a picture placeholder, else `"contain"` | `cover` fills the container by cropping (never stretching); `contain` letterboxes inside the container |
 | `focal` | `[x, y]` in 0..1 | `[0.5, 0.5]` | Crop focus for `cover` (e.g. `[0.2, 0.5]` keeps the left side) |
 | `crop` | `[l, t, r, b]` fractions | null | Extra crop applied after the cover/contain fit |
-| `alt` | string | null | Accessibility description (not yet written to XML by the builder; keep for notes) |
+| `alt` | string | null | Accessibility description; written to OOXML `descr` on the picture (falls back to `"Figure: <caption>"`) |
 
-Placement logic: PICTURE placeholder → placeholder-linked `p:pic` (geometry inherited); OBJECT/BODY placeholder without bullets → placeholder-linked `p:pic` if possible; bullets + single full-width content placeholder → bullets textbox left (38%) + picture right (62%) with a logged fallback; bullets + two content placeholders → left placeholder text, right placeholder geometry picture; caption goes to the layout's remaining body placeholder (e.g. Picture with Caption) or a small textbox under the figure.
+Placement logic: PICTURE placeholder → placeholder-linked `p:pic` (geometry inherited); OBJECT/BODY placeholder without bullets → placeholder-linked `p:pic` if possible (when `mode: contain` and a caption is present, the placeholder is replaced by a contained picture in the upper band so the caption band below is free, logged as a fallback); bullets + single full-width content placeholder → bullets textbox left (38%) + picture right (62%) with a logged fallback; bullets + two content placeholders → left placeholder text, right placeholder geometry picture; caption goes to the layout's remaining body placeholder (e.g. Picture with Caption) or a small textbox under the figure.
 
 ### `table`
 
@@ -75,10 +75,11 @@ Placement logic: PICTURE placeholder → placeholder-linked `p:pic` (geometry in
 | `caption`, `source_ref` | string | Caption line under the table |
 | `col_widths` | array[number] | Relative column weights (auto-derived from text length if omitted) |
 | `font_size` | number | Base size (ladder 14→10 pt by default) |
-| `header` | boolean | Header row styled with theme `accent1` and contrast-picked text |
+| `header` | boolean | Header row styled with theme `accent1` and contrast-picked `lt1`/`dk1` scheme text |
 | `zebra` | boolean | Light `lt2` banding on alternating rows (default true) |
+| `alt` | string | Accessibility description written to the table graphicFrame `descr` (falls back to `"Table: <caption>"`) |
 
-Tables are native editable PPTX tables. The builder estimates row heights from text wrapping and shrinks font along the ladder before flagging overflow.
+Tables are native editable PPTX tables. When built into a content placeholder, the `p:graphicFrame` takes over the placeholder's `<p:ph idx=...>` (placeholder-linked, `placeholder_linked_exhibit` in the build report). The builder estimates row heights from text wrapping and shrinks font along the ladder before flagging overflow; `inplace` grows/shrinks existing table rows down to a 10 pt floor.
 
 ### `chart`
 
@@ -90,8 +91,18 @@ Tables are native editable PPTX tables. The builder estimates row heights from t
 | `x_values` | array[numbers] | Scatter x values |
 | `title`, `x_axis`, `y_axis` | string | Optional chart/axis titles |
 | `caption`, `source_ref` | string | Caption under the chart |
+| `alt` | string | Accessibility description written to the chart graphicFrame `descr` (falls back to `"Chart: <title/caption>"`) |
 
-Charts are created with `python-pptx` + XlsxWriter (embedded workbook); theme colors apply. If chart creation fails (missing dependency or bad data), the build logs `chart_failed` and the rest of the deck continues.
+Charts are created with `python-pptx` + XlsxWriter (embedded workbook); theme colors apply. When built into a content placeholder, the `p:graphicFrame` takes over the placeholder's `<p:ph idx=...>` (placeholder-linked, `placeholder_linked_exhibit`). If chart creation fails (missing dependency or bad data), the build logs `chart_failed` and the rest of the deck continues.
+
+## Pre-flight validation (`validate-plan`)
+
+`deckctl.py validate-plan PLAN.json [--template T.pptx]` checks without third-party dependencies:
+
+- **Errors**: plan not an object; empty/absent slides; non-object slide; missing `kind`; non-string title; wrong types for bullets/columns/evidence/derived_numbers/timing_s; `layout_name` not present in the template (when `--template` is given); figure missing `path` or file not found (relative to plan file), bad `mode`/`focal`/`crop`; table missing columns/rows; chart wrong type/missing series/non-numeric values/scatter missing `x_values`; metrics not 1–4 objects with non-empty value+label; `slide_count_target` not matching the slide count.
+- **Warnings**: unknown `kind`, missing/duplicate id, content slide without title/notes/evidence anchors, table row length mismatch, chart categories mismatch/missing, missing `schema_version`, `col_widths` length mismatch.
+
+Exit code 1 on errors. `--out DIR` writes `plan_validation.json`; `--json` prints the full report.
 
 ## Layout matching (how `build` chooses a layout)
 
@@ -104,9 +115,9 @@ Charts are created with `python-pptx` + XlsxWriter (embedded workbook); theme co
 ## Evidence and numeric rules
 
 - Anchor format: free text containing at least one of `p.N` / `page N` / `第N页` and/or `Fig. N` / `Table N` / `图N` / `表N`, optionally `§section`.
-- Audit parses the page and labels; page must be within the document page count; figure/table labels must exist in the extracted caption index (when captions were found).
-- If you add `"quote"`, audit checks it verbatim (whitespace-normalized, case-insensitive) against the extracted source text.
-- Visible numbers on slides (title, bullets, table cells, metrics, captions) are compared with the source text. A number that is genuinely derived (difference, percentage) goes in `derived_numbers` with a `derivation` explanation; otherwise fix it.
+- Audit parses the page and labels; page must be within the document page count; figure/table labels must exist in the extracted caption index (when captions were found). A label found on a different page than the anchor is a warning (`evidence_page_mismatch`, anchor stays verified but `partial`), not a failure.
+- If you add `"quote"`, audit checks it after NFKC normalization and stripping whitespace/punctuation (case-insensitive). When the anchor names a page and `source_text.md` has page markers, the quote is first checked on that page; found only elsewhere → `evidence_page_mismatch` warning; not found anywhere → fail (`evidence_unverified`).
+- Visible numbers on slides (title, bullets, table cells, metrics, captions) are compared with the source text. When the source has page markers, a number is first checked against the cited page(s): found there counts as verified (`anchor_page`); found only elsewhere → warning `numeric_page_mismatch`; not found anywhere → warning `numeric_claims_unverified`. A number that is genuinely derived (difference, percentage) goes in `derived_numbers` with a `derivation` explanation; otherwise fix it.
 
 ## Skeleton to copy
 

@@ -4,3 +4,9 @@ lxml>=4.6
 Pillow>=9.0
 # Optional: required by python-pptx for native editable charts
 XlsxWriter>=3.0.7
+# Optional runtime extras (install when the runtime allows; all are lazy-imported):
+#   pymupdf    -> embedded-image fallback + caption-guided page crops + PDF fonts/images fallback
+#   pypdf      -> PDF text/fonts/images fallback when Poppler and PyMuPDF are absent
+#   fonttools  -> glyph coverage check (glyph_missing) + offline font family resolution
+#   matplotlib -> synthetic mock renderer used by `deckctl.py selftest`
+# pip install pymupdf pypdf fonttools matplotlib

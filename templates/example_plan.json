@@ -40,6 +40,7 @@
         "准备时间由 45 分钟降至 18 分钟"
       ],
       "notes": "结果上，Method A 的平均准确率为 0.83，基线为 0.70，相对提升 18.6%；准备时间由 45 分钟降至 18 分钟。",
+      "derived_numbers": [{"value": "18.6%", "derivation": "(0.83-0.70)/0.70 relative gain"}],
       "evidence": [
         {"anchor": "p.1 Abstract", "claim": "准确率 0.83 vs 0.70，相对提升 18.6%", "type": "data"},
         {"anchor": "p.1 §3 Results", "claim": "准备时间 45→18 分钟", "type": "data"}
@@ -55,7 +56,8 @@
         "caption": "Figure 1 | Accuracy across five evaluation folds.",
         "source_ref": "p.1 Fig. 1",
         "mode": "cover",
-        "focal": [0.5, 0.5]
+        "focal": [0.5, 0.5],
+        "alt": "折线图：Method A 与基线在五折上的准确率"
       },
       "notes": "图 1 给出五折上的准确率，Method A 在每一折都高于基线。",
       "evidence": [{"anchor": "p.1 Fig. 1", "claim": "五折准确率对比", "type": "figure"}]

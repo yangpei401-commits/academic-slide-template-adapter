@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://example.local/pgdeck/deck_plan.schema.json",
-  "title": "pgdeck deck plan v1.0",
+  "title": "pgdeck deck plan v1.1",
   "type": "object",
   "required": ["slides"],
   "properties": {
@@ -84,7 +84,8 @@
         "col_widths": {"type": "array", "items": {"type": "number"}},
         "font_size": {"type": "number"},
         "header": {"type": "boolean"},
-        "zebra": {"type": "boolean"}
+        "zebra": {"type": "boolean"},
+        "alt": {"type": "string"}
       },
       "additionalProperties": true
     },
@@ -112,7 +113,8 @@
         "x_axis": {"type": "string"},
         "y_axis": {"type": "string"},
         "caption": {"type": "string"},
-        "source_ref": {"type": "string"}
+        "source_ref": {"type": "string"},
+        "alt": {"type": "string"}
       },
       "additionalProperties": true
     },

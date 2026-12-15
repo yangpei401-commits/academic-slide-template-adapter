@@ -56,6 +56,7 @@ def detect_capabilities(resources_yaml: str | None = None) -> dict:
             caps["python"][mod] = False
     path, text = _find_resources_yaml(resources_yaml)
     caps["resources_yaml"] = path
+    caps["env_renderer_cmd"] = bool(os.environ.get("PGDECK_RENDERER_CMD"))
     if text:
         caps["resources_yaml_excerpt"] = text[:3000]
         # harvest any absolute executable paths mentioned in the yaml
@@ -64,6 +65,14 @@ def detect_capabilities(resources_yaml: str | None = None) -> dict:
             if base and (base in RENDERER_NAMES or base in PDF_TOOLS or "render" in base.lower() or "office" in base.lower()):
                 if os.path.exists(m):
                     caps["binaries"].setdefault(base, m)
+        hints = []
+        for line in text.splitlines():
+            low = line.lower()
+            if any(k in low for k in ("render", "office", "libreoffice", "soffice", "pdf")):
+                hints.append(line.strip()[:200])
+            if len(hints) >= 12:
+                break
+        caps["resources_hints"] = hints
     return caps
 
 
@@ -147,6 +156,17 @@ def _pdf_pages_via_fitz(pdf: str):
         return None
 
 
+def _pdf_pages_via_pypdf(pdf: str):
+    try:
+        try:
+            from pypdf import PdfReader  # type: ignore
+        except Exception:
+            from PyPDF2 import PdfReader  # type: ignore
+        return [p.extract_text() or "" for p in PdfReader(pdf).pages]
+    except Exception:
+        return None
+
+
 def _pdf_info(pdf: str, pages):
     n = None
     if which("pdfinfo"):
@@ -157,48 +177,178 @@ def _pdf_info(pdf: str, pages):
                 n = int(m.group(1))
     if n is None and pages is not None:
         n = len(pages)
+    if n is None:
+        try:
+            import fitz  # type: ignore
+            n = fitz.open(pdf).page_count
+        except Exception:
+            pass
+    if n is None:
+        try:
+            try:
+                from pypdf import PdfReader  # type: ignore
+            except Exception:
+                from PyPDF2 import PdfReader  # type: ignore
+            n = len(PdfReader(pdf).pages)
+        except Exception:
+            pass
     return n
 
 
 def _pdf_fonts(pdf: str):
-    if not which("pdffonts"):
-        return None
-    r = run_cmd(["pdffonts", pdf], timeout=60)
-    if r["returncode"] != 0:
-        return None
-    fonts = []
-    started = False
-    for line in r["stdout"].splitlines():
-        if line.startswith("---") or line.startswith(" name"):
-            started = True if line.startswith("---") else started
-            continue
-        if not started or not line.strip():
-            continue
-        parts = re.split(r"\s{2,}", line.strip())
-        if len(parts) >= 6:
-            fonts.append({"name": parts[0], "type": parts[1], "encoding": parts[2], "emb": parts[3].lower() == "yes",
-                          "sub": parts[4].lower() == "yes", "uni": parts[5].lower() == "yes"})
-        else:
-            tokens = line.split()
-            if len(tokens) >= 5:
-                fonts.append({"name": tokens[0], "type": " ".join(tokens[1:-4]), "encoding": "",
-                              "emb": "yes" in [t.lower() for t in tokens], "sub": False, "uni": False})
-    return fonts
+    if which("pdffonts"):
+        r = run_cmd(["pdffonts", pdf], timeout=60)
+        if r["returncode"] == 0:
+            fonts = []
+            started = False
+            for line in r["stdout"].splitlines():
+                if line.startswith("---") or line.startswith(" name"):
+                    started = True if line.startswith("---") else started
+                    continue
+                if not started or not line.strip():
+                    continue
+                parts = re.split(r"\s{2,}", line.strip())
+                if len(parts) >= 6:
+                    fonts.append({"name": parts[0], "type": parts[1], "encoding": parts[2], "emb": parts[3].lower() == "yes",
+                                  "sub": parts[4].lower() == "yes", "uni": parts[5].lower() == "yes"})
+                else:
+                    tokens = line.split()
+                    if len(tokens) >= 5:
+                        fonts.append({"name": tokens[0], "type": " ".join(tokens[1:-4]), "encoding": "",
+                                      "emb": "yes" in [t.lower() for t in tokens], "sub": False, "uni": False})
+            return fonts
+    # PyMuPDF fallback
+    try:
+        import fitz  # type: ignore
+        doc = fitz.open(pdf)
+        seen = {}
+        for page in doc:
+            for f in page.get_fonts(full=True):
+                # (xref, ext, type, basefont, name, encoding, ...)
+                xref = f[0] if len(f) > 0 else 0
+                ext = str(f[1] or "").lower() if len(f) > 1 else ""
+                ftype = str(f[2] or "") if len(f) > 2 else ""
+                base = str(f[3] or "") if len(f) > 3 else ""
+                enc = str(f[5] or "") if len(f) > 5 else ""
+                name = re.sub(r"^[A-Z]{6}\+", "", base or f"font_{xref}")
+                emb = ext not in ("", "n/a", "none")
+                uni = "uni" in enc.lower() or "utf" in enc.lower() or "identity" in enc.lower()
+                if name not in seen:
+                    seen[name] = {"name": name, "type": ftype, "encoding": enc, "emb": emb, "sub": False, "uni": uni,
+                                  "source": "pymupdf"}
+        if seen:
+            return list(seen.values())
+    except Exception:
+        pass
+    # pypdf fallback
+    try:
+        try:
+            from pypdf import PdfReader  # type: ignore
+        except Exception:
+            from PyPDF2 import PdfReader  # type: ignore
+        reader = PdfReader(pdf)
+        seen = {}
+        for page in reader.pages:
+            res = page.get("/Resources")
+            try:
+                res = res.get_object() if hasattr(res, "get_object") else res
+            except Exception:
+                pass
+            fonts = res.get("/Font") if res else None
+            try:
+                fonts = fonts.get_object() if hasattr(fonts, "get_object") else fonts
+            except Exception:
+                pass
+            if not fonts:
+                continue
+            for key, fref in fonts.items():
+                try:
+                    fobj = fref.get_object() if hasattr(fref, "get_object") else fref
+                    base = str(fobj.get("/BaseFont", key)).lstrip("/")
+                    desc = fobj.get("/FontDescriptor")
+                    if desc is None and fobj.get("/DescendantFonts"):
+                        df = fobj["/DescendantFonts"][0]
+                        df = df.get_object() if hasattr(df, "get_object") else df
+                        desc = df.get("/FontDescriptor")
+                    desc = desc.get_object() if hasattr(desc, "get_object") else desc
+                    emb = bool(desc and any(k in desc for k in ("/FontFile", "/FontFile2", "/FontFile3")))
+                    enc = str(fobj.get("/Encoding", ""))
+                    if base not in seen:
+                        seen[base] = {"name": base, "type": str(fobj.get("/Subtype", "")).lstrip("/"), "encoding": enc,
+                                      "emb": emb, "sub": False, "uni": "Identity" in enc or "Uni" in enc, "source": "pypdf"}
+                except Exception:
+                    continue
+        if seen:
+            return list(seen.values())
+    except Exception:
+        pass
+    return None
 
 
 def _pdf_images_per_page(pdf: str):
-    if not which("pdfimages"):
-        return None
-    r = run_cmd(["pdfimages", "-list", pdf], timeout=60)
-    if r["returncode"] != 0:
-        return None
-    per_page = {}
-    for line in r["stdout"].splitlines():
-        parts = line.split()
-        if len(parts) >= 5 and parts[0].isdigit() and parts[1].isdigit() and parts[2] == "image":
-            p = int(parts[0])
-            per_page[p] = per_page.get(p, 0) + 1
-    return per_page
+    if which("pdfimages"):
+        r = run_cmd(["pdfimages", "-list", pdf], timeout=60)
+        if r["returncode"] == 0:
+            per_page = {}
+            for line in r["stdout"].splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[0].isdigit() and parts[1].isdigit() and parts[2] == "image":
+                    p = int(parts[0])
+                    per_page[p] = per_page.get(p, 0) + 1
+            return per_page
+    try:
+        import fitz  # type: ignore
+        doc = fitz.open(pdf)
+        per_page = {}
+        for i, page in enumerate(doc, start=1):
+            n = len(page.get_images(full=True))
+            if n:
+                per_page[i] = n
+        return per_page
+    except Exception:
+        pass
+    try:
+        try:
+            from pypdf import PdfReader  # type: ignore
+        except Exception:
+            from PyPDF2 import PdfReader  # type: ignore
+        per_page = {}
+        for i, page in enumerate(PdfReader(pdf).pages, start=1):
+            res = page.get("/Resources")
+            try:
+                res = res.get_object() if hasattr(res, "get_object") else res
+            except Exception:
+                pass
+            xo = res.get("/XObject") if res else None
+            try:
+                xo = xo.get_object() if hasattr(xo, "get_object") else xo
+            except Exception:
+                pass
+            cnt = 0
+            if xo:
+                for _, ref in xo.items():
+                    try:
+                        ob = ref.get_object() if hasattr(ref, "get_object") else ref
+                        if str(ob.get("/Subtype", "")) == "/Image":
+                            cnt += 1
+                    except Exception:
+                        pass
+            if cnt:
+                per_page[i] = cnt
+        return per_page
+    except Exception:
+        pass
+    return None
+
+
+def _valid_pdf(path: str) -> bool:
+    try:
+        if not os.path.exists(path) or os.path.getsize(path) < 500:
+            return False
+        with open(path, "rb") as f:
+            return f.read(5).startswith(b"%PDF")
+    except Exception:
+        return False
 
 
 def render_pdf_to_png(pdf: str, png_dir: str, dpi: int = 110):
@@ -285,7 +435,11 @@ def _split_cmd(cmd_str: str):
 
 
 def _try_renderer(pptx: str, out_pdf: str, work_dir: str, renderer_cmd: str | None, caps: dict):
-    """Attempt PPTX -> PDF conversion. Returns (ok, renderer_info, attempts)."""
+    """Attempt PPTX -> PDF conversion. Returns (ok, renderer_info, attempts).
+
+    A conversion only counts as successful if the produced file starts with %PDF.
+    renderer_cmd falls back to the PGDECK_RENDERER_CMD environment variable.
+    """
     attempts = []
     out_pdf_abs = os.path.abspath(out_pdf)
     ensure_dir(os.path.dirname(out_pdf_abs))
@@ -295,14 +449,25 @@ def _try_renderer(pptx: str, out_pdf: str, work_dir: str, renderer_cmd: str | No
             os.remove(out_pdf_abs)
         except Exception:
             pass
+    if not renderer_cmd:
+        renderer_cmd = os.environ.get("PGDECK_RENDERER_CMD") or None
     if renderer_cmd:
+        src = "env:PGDECK_RENDERER_CMD" if renderer_cmd == os.environ.get("PGDECK_RENDERER_CMD") else "arg"
         parts = [p.replace("{in}", pptx).replace("{out}", out_pdf_abs).replace("{outdir}", tmpdir)
                  for p in _split_cmd(renderer_cmd)]
         r = run_cmd(parts, timeout=300, cwd=tmpdir)
         attempts.append({"cmd": parts, "returncode": r["returncode"], "stderr": r["stderr"][-500:], "error": r["error"]})
-        if os.path.exists(out_pdf_abs):
-            return True, {"tool": "custom", "cmd_template": renderer_cmd}, attempts
-        return False, {"tool": "custom", "cmd_template": renderer_cmd}, attempts
+        if _valid_pdf(out_pdf_abs):
+            return True, {"tool": "custom", "cmd_template": renderer_cmd, "source": src}, attempts
+        # some custom commands write into {outdir} instead of {out}
+        cands = []
+        for fn in os.listdir(tmpdir):
+            if fn.lower().endswith(".pdf"):
+                cands.append(os.path.join(tmpdir, fn))
+        if cands and _valid_pdf(cands[0]):
+            shutil.copyfile(cands[0], out_pdf_abs)
+            return True, {"tool": "custom", "cmd_template": renderer_cmd, "source": src, "picked_from_outdir": os.path.basename(cands[0])}, attempts
+        return False, {"tool": "custom", "cmd_template": renderer_cmd, "source": src}, attempts
 
     tool = None
     for name in RENDERER_NAMES:
@@ -310,28 +475,72 @@ def _try_renderer(pptx: str, out_pdf: str, work_dir: str, renderer_cmd: str | No
         if p:
             tool = (name, p)
             break
-    # CLI helper named office-renderer (unknown argument convention): probe help then common forms
     if tool and tool[0] == "office-renderer":
         p = tool[1]
         h = run_cmd([p, "--help"], timeout=20)
         help_text = (h["stdout"] + "\n" + h["stderr"])
+        if not help_text.strip():
+            h = run_cmd([p, "-h"], timeout=20)
+            help_text = (h["stdout"] + "\n" + h["stderr"])
         pats = []
-        if "{out}" in help_text and "{in}" in help_text:
-            pats = [[p, "convert", "{in}", "--output", "{out}"], [p, "convert", "{in}", "{out}"]]
-        pats += [
+        # honour explicit templates documented in --help
+        for m in re.findall(r"[^\n]*\{in\}[^\n]*\{out\}[^\n]*|[^\n]*\{in\}[^\n]*", help_text):
+            tpl = _split_cmd(m.strip())
+            if tpl:
+                tpl = [t.replace("{in}", pptx).replace("{out}", out_pdf_abs).replace("{outdir}", tmpdir) for t in tpl]
+                if tpl[0] not in (p, "office-renderer", "Usage:", "usage:"):
+                    pats.append(tpl)
+        if "{out}" in help_text and "{in}" in help_text and not pats:
+            pats = [[p, "convert", pptx, "--output", out_pdf_abs], [p, "convert", pptx, out_pdf_abs]]
+        if "{outdir}" in help_text:
+            pats.append([p, "convert", pptx, "--outdir", tmpdir])
+        # flag discovery from help
+        flag_out = "--output" if "--output" in help_text else ("--out" if "--out" in help_text else ("-o" if re.search(r"(?<![\w-])-o\b", help_text) else None))
+        flag_fmt = "--format" if "--format" in help_text else ("-f" if re.search(r"(?<![\w-])-f\b", help_text) else None)
+        flag_in = "--input" if "--input" in help_text else ("-i" if re.search(r"(?<![\w-])-i\b", help_text) else None)
+        has_convert = ("convert" in help_text.lower()) or ("subcommand" in help_text.lower())
+        templates = []
+        if has_convert:
+            templates.append([p, "convert"])
+        templates.append([p])
+        variants = []
+        for base in templates:
+            if flag_out:
+                variants.append(base + [pptx] + ([flag_fmt, "pdf"] if flag_fmt else []) + [flag_out, out_pdf_abs])
+                variants.append(base + (["--input", pptx] if flag_in else [pptx]) + [flag_out, out_pdf_abs])
+            variants.append(base + [pptx, out_pdf_abs])
+        pats += variants + [
+            [p, "convert", "--input", pptx, "--output", out_pdf_abs],
+            [p, "convert", pptx, "--output", out_pdf_abs, "--format", "pdf"],
+            [p, "convert", pptx, "-o", out_pdf_abs],
+            [p, "convert", pptx, "--format", "pdf", "--out", out_pdf_abs],
             [p, "convert", pptx, "--out", out_pdf_abs],
             [p, "convert", pptx, "--output", out_pdf_abs],
             [p, "convert", pptx, out_pdf_abs],
+            [p, "--headless", "--convert-to", "pdf", "--outdir", tmpdir, pptx],
             [p, pptx, "--output", out_pdf_abs],
             [p, pptx, "--out", out_pdf_abs],
+            [p, pptx, "-o", out_pdf_abs],
             [p, pptx, out_pdf_abs],
         ]
+        seen = set()
         for args in pats:
+            key = tuple(args)
+            if key in seen:
+                continue
+            seen.add(key)
             r = run_cmd(args, timeout=240, cwd=tmpdir)
             attempts.append({"cmd": args, "returncode": r["returncode"], "stderr": r["stderr"][-400:], "error": r["error"]})
-            if os.path.exists(out_pdf_abs) and os.path.getsize(out_pdf_abs) > 1000:
-                return True, {"tool": "office-renderer", "help_excerpt": help_text[:600]}, attempts
-        return False, {"tool": "office-renderer", "help_excerpt": help_text[:600]}, attempts
+            if _valid_pdf(out_pdf_abs):
+                return True, {"tool": "office-renderer", "help_excerpt": help_text[:800], "args": args}, attempts
+            # tool wrote some pdf into tmpdir
+            cands = [os.path.join(tmpdir, f) for f in os.listdir(tmpdir)
+                     if f.lower().endswith(".pdf") and os.path.getsize(os.path.join(tmpdir, f)) > 1000]
+            if cands and _valid_pdf(cands[0]):
+                shutil.copyfile(cands[0], out_pdf_abs)
+                return True, {"tool": "office-renderer", "help_excerpt": help_text[:800], "args": args,
+                              "picked_from_outdir": os.path.basename(cands[0])}, attempts
+        return False, {"tool": "office-renderer", "help_excerpt": help_text[:800]}, attempts
     if tool and tool[0] in ("soffice", "libreoffice"):
         p = tool[1]
         args = [p, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", tmpdir, pptx]
@@ -339,14 +548,15 @@ def _try_renderer(pptx: str, out_pdf: str, work_dir: str, renderer_cmd: str | No
         attempts.append({"cmd": args, "returncode": r["returncode"], "stderr": r["stderr"][-400:], "error": r["error"]})
         stem = os.path.splitext(os.path.basename(pptx))[0] + ".pdf"
         cand = os.path.join(tmpdir, stem)
-        if os.path.exists(cand) and os.path.getsize(cand) > 1000:
+        if _valid_pdf(cand):
             shutil.copyfile(cand, out_pdf_abs)
             return True, {"tool": tool[0]}, attempts
         # soffice sometimes writes on stderr while returning 0; search any pdf in tmpdir
         pdfs = [f for f in os.listdir(tmpdir) if f.lower().endswith(".pdf")]
-        if pdfs:
-            shutil.copyfile(os.path.join(tmpdir, pdfs[0]), out_pdf_abs)
-            return True, {"tool": tool[0]}, attempts
+        for fn in pdfs:
+            if _valid_pdf(os.path.join(tmpdir, fn)):
+                shutil.copyfile(os.path.join(tmpdir, fn), out_pdf_abs)
+                return True, {"tool": tool[0]}, attempts
         return False, {"tool": tool[0]}, attempts
     if tool and tool[0] == "unoconv":
         args = [tool[1], "-f", "pdf", "-o", tmpdir, pptx]
@@ -354,7 +564,7 @@ def _try_renderer(pptx: str, out_pdf: str, work_dir: str, renderer_cmd: str | No
         attempts.append({"cmd": args, "returncode": r["returncode"], "stderr": r["stderr"][-400:], "error": r["error"]})
         stem = os.path.splitext(os.path.basename(pptx))[0] + ".pdf"
         cand = os.path.join(tmpdir, stem)
-        if os.path.exists(cand):
+        if _valid_pdf(cand):
             shutil.copyfile(cand, out_pdf_abs)
             return True, {"tool": "unoconv"}, attempts
         return False, {"tool": "unoconv"}, attempts
@@ -362,8 +572,17 @@ def _try_renderer(pptx: str, out_pdf: str, work_dir: str, renderer_cmd: str | No
         args = [tool[1], pptx, out_pdf_abs]
         r = run_cmd(args, timeout=300, cwd=tmpdir)
         attempts.append({"cmd": args, "returncode": r["returncode"], "stderr": r["stderr"][-400:], "error": r["error"]})
-        return os.path.exists(out_pdf_abs), {"tool": "pptx2pdf"}, attempts
-    return False, {"tool": None, "reason": "no PPTX->PDF renderer found on PATH or in resources.yaml"}, attempts
+        return _valid_pdf(out_pdf_abs), {"tool": "pptx2pdf"}, attempts
+    if tool and tool[0] == "onlyoffice-converter":
+        p = tool[1]
+        for args in ([p, pptx, out_pdf_abs], [p, "--convert", pptx, "--output", out_pdf_abs],
+                     [p, pptx, "--output", out_pdf_abs]):
+            r = run_cmd(args, timeout=300, cwd=tmpdir)
+            attempts.append({"cmd": args, "returncode": r["returncode"], "stderr": r["stderr"][-400:], "error": r["error"]})
+            if _valid_pdf(out_pdf_abs):
+                return True, {"tool": "onlyoffice-converter"}, attempts
+        return False, {"tool": "onlyoffice-converter"}, attempts
+    return False, {"tool": None, "reason": "no PPTX->PDF renderer found on PATH, resources.yaml or PGDECK_RENDERER_CMD"}, attempts
 
 
 def render_deck(pptx_path: str, pdf_out: str, previews_dir: str, work_dir: str,
@@ -377,7 +596,7 @@ def render_deck(pptx_path: str, pdf_out: str, previews_dir: str, work_dir: str,
     slides_expected = _pptx_texts(pptx_path) if HAS_PPTX else []
     ok, rinfo, attempts = _try_renderer(pptx_path, pdf_out, work_dir, renderer_cmd, caps)
     report = {
-        "schema_version": "pgdeck-render/1.0",
+        "schema_version": "pgdeck-render/1.1",
         "rendered_at": now_iso(),
         "deck_path": os.path.abspath(pptx_path),
         "deck_sha256": sha256_file(pptx_path),
@@ -398,21 +617,21 @@ def render_deck(pptx_path: str, pdf_out: str, previews_dir: str, work_dir: str,
         "slides": [],
         "issues": [],
     }
-    if not ok or not os.path.exists(pdf_out):
-        if rinfo.get("tool") is None and not renderer_cmd:
+    if not ok or not _valid_pdf(pdf_out):
+        if rinfo.get("tool") is None and not renderer_cmd and not os.environ.get("PGDECK_RENDERER_CMD"):
             report["status"] = "unavailable"
             report["issues"].append({"level": "warn", "code": "renderer_unavailable",
-                                     "message": "No PPTX->PDF renderer detected. Read environment/resources.yaml, run `<tool> --help`, then pass --renderer-cmd \"<cmd> {in} {out}\"."})
+                                     "message": "No PPTX->PDF renderer detected. Read environment/resources.yaml, run `<tool> --help`, then pass --renderer-cmd \"<cmd> {in} {out}\" or set PGDECK_RENDERER_CMD."})
         else:
             report["status"] = "failed"
             report["issues"].append({"level": "fail", "code": "pdf_export_failed",
-                                     "message": f"Renderer {rinfo.get('tool')} failed to produce {pdf_out}; see attempts."})
+                                     "message": f"Renderer {rinfo.get('tool')} failed to produce a valid PDF at {pdf_out}; see attempts."})
         write_json(os.path.join(work_dir, "render_report.json"), report)
         _write_md(work_dir, report)
         return report
 
     report["pdf_sha256"] = sha256_file(pdf_out)
-    pages = _pdf_pages_via_pdftotext(pdf_out) or _pdf_pages_via_fitz(pdf_out)
+    pages = _pdf_pages_via_pdftotext(pdf_out) or _pdf_pages_via_fitz(pdf_out) or _pdf_pages_via_pypdf(pdf_out)
     npages = _pdf_info(pdf_out, pages)
     report["pages"] = npages
     report["page_count_match"] = (npages == len(slides_expected)) if (npages is not None and slides_expected) else None
@@ -503,6 +722,10 @@ def render_deck(pptx_path: str, pdf_out: str, previews_dir: str, work_dir: str,
         "status": report["status"], "pages": npages, "page_count_match": report["page_count_match"],
         "min_text_coverage": min(covs) if covs else None, "mean_text_coverage": round(sum(covs) / len(covs), 4) if covs else None,
         "preview_count": png["count"], "fails": sum(1 for x in levels if x == "fail"), "warns": sum(1 for x in levels if x == "warn"),
+        "pdf_valid": True, "renderer": (rinfo or {}).get("tool"),
+        "pages_text_method": ("pdftotext" if which("pdftotext") else ("pymupdf" if pages is not None else None)),
+        "fonts_source": ("poppler" if which("pdffonts") else ("pymupdf/pypdf" if fonts is not None else None)),
+        "images_source": ("poppler" if which("pdfimages") else ("pymupdf/pypdf" if imgs is not None else None)),
     }
     write_json(os.path.join(work_dir, "render_report.json"), report)
     _write_md(work_dir, report)

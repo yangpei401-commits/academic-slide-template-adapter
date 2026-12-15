@@ -1,6 +1,7 @@
 """Raw OOXML inspection helpers (lxml + zipfile; no python-pptx dependency)."""
 from __future__ import annotations
 
+import os
 import posixpath
 import zipfile
 from typing import Any
@@ -430,4 +431,29 @@ def template_markdown(report: dict) -> str:
         lines.append("## Warnings")
         for w in report["warnings"]:
             lines.append(f"- {w}")
+    return "\n".join(lines) + "\n"
+
+
+def template_brief_markdown(report: dict) -> str:
+    """Compact layout cheat-sheet for the agent (keeps prompt/token budget small)."""
+    ss = report.get("slide_size", {})
+    th = report.get("theme", {})
+    lines = [f"# Template brief: {os.path.basename(report.get('source_path') or '')}", ""]
+    lines.append(f"- Slide: {ss.get('width_in')} x {ss.get('height_in')} in ({ss.get('aspect')}); layouts: {report.get('layout_count')}; existing slides: {len(report.get('existing_slides', []))}")
+    mj = (th.get("fonts", {}) or {}).get("major", {})
+    mn = (th.get("fonts", {}) or {}).get("minor", {})
+    lines.append(f"- Theme fonts: major={mj.get('latin')}/{mj.get('ea')}; minor={mn.get('latin')}/{mn.get('ea')}")
+    lines.append(f"- Theme colors: " + ", ".join(f"{k}=#{v}" for k, v in (th.get("colors") or {}).items()))
+    lines.append("")
+    lines.append("| # | layout (use as layout_name) | type | placeholders idx:type@x,y,w,h(in) |")
+    lines.append("|---|---|---|---|")
+    for i, l in enumerate(report.get("layouts", []), start=1):
+        phs = []
+        for p in l.get("placeholders", []):
+            if p.get("latent"):
+                continue
+            loc = f"@({p.get('left_in')},{p.get('top_in')},{p.get('width_in')},{p.get('height_in')})" if "left_in" in p else "@inherited"
+            phs.append(f"{p['idx']}:{p['type']}{loc}")
+        lines.append(f"| {i} | {l['name']} | {l['type']} | {'; '.join(phs) if phs else '(no placeholders)'} |")
+    lines.append("")
     return "\n".join(lines) + "\n"

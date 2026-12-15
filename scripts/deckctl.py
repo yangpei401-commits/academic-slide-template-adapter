@@ -75,7 +75,8 @@ def cmd_doctor(a):
     if pptx_ver is None:
         info["advice"].append("python-pptx missing: run `python3 -m pip install python-pptx lxml pillow` or use the runtime scientific-python tool.")
     if not any(k in caps["binaries"] for k in ("office-renderer", "soffice", "libreoffice", "unoconv", "pptx2pdf")):
-        info["advice"].append("No PPTX->PDF renderer on PATH. Check environment/resources.yaml for the office-renderer entry and pass --renderer-cmd \"<cmd> {in} {out}\" to render.")
+        info["advice"].append("No PPTX->PDF renderer on PATH. Check environment/resources.yaml for the office-renderer entry and pass --renderer-cmd \"<cmd> {in} {out}\" or set PGDECK_RENDERER_CMD.")
+    info["advice"].append("Render checks accept PGDECK_RENDERER_CMD=<cmd with {in}/{out}/{outdir}> as an alternative to --renderer-cmd.")
     if not any(k in caps["binaries"] for k in ("pdftoppm", "pdftocairo")):
         info["advice"].append("pdftoppm/pdftocairo not found; PNG previews need the runtime pdf-render-tool or PyMuPDF.")
     print_json(info)
@@ -91,15 +92,37 @@ def cmd_inspect_template(a):
     md = ooxml.template_markdown(rep)
     with open(os.path.join(a.out, "template_report.md"), "w", encoding="utf-8") as f:
         f.write(md)
-    summary = {"ok": True, "template": os.path.abspath(a.template),
-               "slide_size": rep["slide_size"], "layouts": rep["layout_count"],
-               "masters": rep["master_count"], "existing_slides": len(rep["existing_slides"]),
-               "theme_colors": rep.get("theme", {}).get("colors"),
-               "theme_fonts": {k: {kk: vv for kk, vv in v.items() if kk in ("latin", "ea")} for k, v in rep.get("theme", {}).get("fonts", {}).items()},
-               "out": os.path.join(a.out, "template_report.json"),
-               "layouts_summary": rep.get("layouts_summary")}
+    brief_md_text = ooxml.template_brief_markdown(rep)
+    with open(os.path.join(a.out, "template_brief.md"), "w", encoding="utf-8") as f:
+        f.write(brief_md_text)
+    brief = {
+        "slide_size": rep["slide_size"], "aspect": rep["slide_size"].get("aspect"),
+        "layout_count": rep["layout_count"], "existing_slides": len(rep["existing_slides"]),
+        "theme_fonts": {k: {kk: vv for kk, vv in v.items() if kk in ("latin", "ea")}
+                        for k, v in rep.get("theme", {}).get("fonts", {}).items()},
+        "theme_colors": rep.get("theme", {}).get("colors"),
+        "layouts": [{"name": l["name"], "type": l["type"],
+                     "placeholders": [s for s in ls["placeholders"]]}
+                    for l, ls in zip(rep["layouts"], rep["layouts_summary"])],
+        "brief_md": os.path.join(a.out, "template_brief.md"),
+    }
+    write_json(os.path.join(a.out, "template_brief.json"), brief)
+    if a.brief:
+        summary = {"ok": True, "brief": True, "template": os.path.abspath(a.template), **brief,
+                   "out": os.path.join(a.out, "template_report.json"), "brief_md_path": brief["brief_md"],
+                   "hint": "Full report in template_report.json/.md; use layout names exactly as shown above."}
+    else:
+        summary = {"ok": True, "template": os.path.abspath(a.template),
+                   "slide_size": rep["slide_size"], "layouts": rep["layout_count"],
+                   "masters": rep["master_count"], "existing_slides": len(rep["existing_slides"]),
+                   "theme_colors": rep.get("theme", {}).get("colors"),
+                   "theme_fonts": {k: {kk: vv for kk, vv in v.items() if kk in ("latin", "ea")} for k, v in rep.get("theme", {}).get("fonts", {}).items()},
+                   "out": os.path.join(a.out, "template_report.json"),
+                   "brief_md": os.path.join(a.out, "template_brief.md"),
+                   "layouts_summary": rep.get("layouts_summary")}
     print_json(summary)
-    _log(a.work or a.out, "inspect-template", {"template": a.template}, {"layouts": rep["layout_count"]}, time.time() - t0)
+    _log(a.work or a.out, "inspect-template", {"template": a.template, "brief": bool(a.brief)},
+         {"layouts": rep["layout_count"]}, time.time() - t0)
 
 
 def cmd_extract_source(a):
@@ -111,6 +134,7 @@ def cmd_extract_source(a):
         "documents": [{"rel": d["rel"], "pages": d.get("pages"), "chars": d.get("char_count")} for d in man["documents"]],
         "figures_captions": len(man["figures"]), "table_captions": len(man["tables"]),
         "images": len(man["images"]), "page_renders": len(man.get("page_renders", [])),
+        "figure_assets": len(man.get("figure_assets", [])),
         "candidate_templates": man["candidate_templates"], "candidate_decks": man["candidate_decks"],
         "warnings": man["warnings"][:8],
         "manifest": os.path.join(a.out, "source_manifest.json"),
@@ -123,11 +147,17 @@ def cmd_extract_source(a):
 def cmd_extract_deck(a):
     from pgdeck import extract
     t0 = time.time()
-    rep = extract.extract_deck(a.deck, a.out)
+    rep = extract.extract_deck(a.deck, a.out, render=bool(getattr(a, "render", False)))
     summary = {"ok": True, "out": os.path.abspath(a.out), "slides": rep["slide_count"],
-               "slide_size": rep["slide_size_in"], "files": ["starting_deck.json", "starting_plan_skeleton.json", "starting_deck.md"]}
+               "slide_size": rep["slide_size_in"],
+               "complex_shapes": rep.get("complex_shape_count", 0),
+               "complex_types": sorted({c["type"] for c in rep.get("complex_shapes", [])}),
+               "rendered": {k: (rep.get("rendered") or {}).get(k) for k in ("requested", "status", "pages")},
+               "figure_assets": sum(len(s.get("figures", [])) for s in rep.get("slides", [])),
+               "files": ["starting_deck.json", "starting_plan_skeleton.json", "starting_deck.md"]}
     print_json(summary)
-    _log(a.work or a.out, "extract-deck", {"deck": a.deck}, {"slides": rep["slide_count"]}, time.time() - t0)
+    _log(a.work or a.out, "extract-deck", {"deck": a.deck, "render": bool(getattr(a, "render", False))},
+         {"slides": rep["slide_count"], "complex": rep.get("complex_shape_count", 0)}, time.time() - t0)
 
 
 def cmd_build(a):
@@ -158,7 +188,9 @@ def cmd_audit(a):
     rep = audit.audit_deck(a.pptx, a.template, a.plan, a.source_manifest, a.work)
     summary = {"ok": rep["overall"] != "fail", "overall": rep["overall"], "counts": rep["counts"],
                "template_compliance": {k: rep["template_compliance"].get(k) for k in
-                                       ("slide_count", "placeholder_shapes", "placeholder_inheritance_pct", "layout_usage", "pictures", "tables", "charts")},
+                                       ("slide_count", "placeholder_shapes", "placeholder_inheritance_pct", "layout_usage",
+                                        "pictures", "tables", "charts", "table_placeholder_linked", "chart_placeholder_linked",
+                                        "text_overlap_warnings", "glyph_check")},
                "evidence": rep["evidence"],
                "top_issues": [{"slide": i.get("slide"), "level": i["level"], "code": i["code"], "message": i["message"]} for i in rep["issues"][:12]],
                "report": os.path.join(a.work, "audit_report.json")}
@@ -214,6 +246,47 @@ def cmd_verify_skill(a):
         raise SystemExit(1)
 
 
+def cmd_validate_plan(a):
+    from pgdeck import ooxml, plan as plan_mod
+    t0 = time.time()
+    plan = read_json(a.plan)
+    if plan is None:
+        die(f"Plan not found or invalid JSON: {a.plan}", 2)
+    tpl_rep = None
+    if a.template:
+        tpl_rep = read_json(a.template_report) if a.template_report else None
+        if tpl_rep is None:
+            tpl_rep = ooxml.inspect_template(a.template)
+    rep = plan_mod.validate_plan(plan, template_report=tpl_rep, plan_path=a.plan)
+    if a.out:
+        ensure_dir(a.out)
+        write_json(os.path.join(a.out, "plan_validation.json"), rep)
+    for e in rep["errors"]:
+        print("ERROR   " + e, file=sys.stderr)
+    for w in rep["warnings"]:
+        print("WARNING " + w)
+    print(f"plan validation: {'OK' if rep['ok'] else 'FAILED'} ({len(rep['errors'])} errors, "
+          f"{len(rep['warnings'])} warnings, {rep['stats'].get('slides', 0)} slides)")
+    if a.json:
+        print_json(rep)
+    _log(a.work, "validate-plan", {"plan": a.plan, "template": a.template}, rep["stats"], time.time() - t0, ok=rep["ok"])
+    if not rep["ok"]:
+        raise SystemExit(1)
+
+
+def cmd_selftest(a):
+    from pgdeck import selftest
+    rep = selftest.run_selftest(a.work, keep=bool(a.keep), quick=bool(a.quick))
+    print_json(rep)
+    _log(a.work, "selftest", {"work": a.work, "quick": bool(a.quick)},
+         {"ok": rep.get("ok"), "checks": len(rep.get("checks", []))}, rep.get("elapsed_s"))
+    if not rep.get("ok"):
+        for c in rep.get("checks", []):
+            if not c.get("ok"):
+                print(f"FAIL  {c.get('name')}: {c.get('detail')}", file=sys.stderr)
+        raise SystemExit(1)
+
+
 def cmd_pipeline(a):
     """One-shot: extract (if needed) -> inspect template -> build -> audit -> render -> finalize -> verify."""
     from pgdeck import audit, build, extract, finalize, ooxml, render as rnd
@@ -254,6 +327,8 @@ def cmd_pipeline(a):
     write_json(os.path.join(work, "template_report.json"), tpl_rep)
     with open(os.path.join(work, "template_report.md"), "w", encoding="utf-8") as f:
         f.write(ooxml.template_markdown(tpl_rep))
+    with open(os.path.join(work, "template_brief.md"), "w", encoding="utf-8") as f:
+        f.write(ooxml.template_brief_markdown(tpl_rep))
     plan = a.plan or os.path.join(work, "deck_plan.json")
     if not os.path.exists(plan):
         die(f"Plan not found: {plan}. Write the content plan first (see references/plan-schema.md).", 2)
@@ -273,6 +348,7 @@ def cmd_pipeline(a):
         "slides": b_rep.get("slide_count"), "audit_overall": a_rep.get("overall"), "audit_counts": a_rep.get("counts"),
         "render_status": r_rep.get("status"), "render_pages": r_rep.get("pages"),
         "verify_ok": ver["ok"], "verify_failures": ver["failures"],
+        "contract_unresolved": ((res.get("contract_fill") or {}).get("unresolved") or [])[:8],
         "limitations": res.get("limitations"), "out_dir": os.path.abspath(out),
         "elapsed_s": round(time.time() - t0, 2),
     }
@@ -294,6 +370,7 @@ def build_parser():
     s = sub.add_parser("inspect-template", help="inspect masters/layouts/placeholders/theme of a .pptx/.potx template")
     s.add_argument("template")
     s.add_argument("--out", required=True)
+    s.add_argument("--brief", action="store_true", help="print only the compact layout/theme brief (still writes full reports)")
     s.add_argument("--work", default=None)
     s.set_defaults(func=cmd_inspect_template)
 
@@ -307,8 +384,24 @@ def build_parser():
     s = sub.add_parser("extract-deck", help="extract a starting deck into structured JSON + plan skeleton + assets")
     s.add_argument("deck")
     s.add_argument("--out", required=True)
+    s.add_argument("--render", action="store_true", help="also render starting deck pages to PNG (controlled image fallback for complex shapes)")
     s.add_argument("--work", default=None)
     s.set_defaults(func=cmd_extract_deck)
+
+    s = sub.add_parser("validate-plan", help="pre-flight validate deck_plan.json (schema, figure paths, layout names, evidence, target count)")
+    s.add_argument("plan")
+    s.add_argument("--template", default=None)
+    s.add_argument("--template-report", default=None)
+    s.add_argument("--out", default=None)
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--work", default=None)
+    s.set_defaults(func=cmd_validate_plan)
+
+    s = sub.add_parser("selftest", help="synthetic end-to-end self-test (build -> audit -> inplace -> finalize -> verify)")
+    s.add_argument("--work", required=True)
+    s.add_argument("--quick", action="store_true", help="skip render/PDF assertions when no renderer mock is needed")
+    s.add_argument("--keep", action="store_true", help="keep generated synthetic files (default: keep reports, remove temp copies)")
+    s.set_defaults(func=cmd_selftest)
 
     s = sub.add_parser("build", help="build a template-faithful deck from deck_plan.json")
     s.add_argument("plan")
