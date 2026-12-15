@@ -1,0 +1,64 @@
+{
+  "_example": true,
+  "_illustrative": true,
+  "_note": "Illustrative skeleton only. Replace all titles, numbers, paths and anchors with actual case material. The figure path points to a placeholder image you must provide or remove.",
+  "schema_version": "1.0",
+  "case_id": "example-000",
+  "meta": {
+    "title": "模板感知的学术幻灯片适配",
+    "subtitle": "示例研究：从论文证据到可编辑模板化演示",
+    "author": "A. Example",
+    "affiliation": "Synthetic Studies Lab",
+    "date": "2025",
+    "language": "zh",
+    "audience": "实验室组会",
+    "duration_min": 6,
+    "slide_count_target": 3,
+    "footer": "Example Study (synthetic demo)",
+    "page_numbers": true,
+    "cover_no_footer": true
+  },
+  "slides": [
+    {
+      "id": "S01",
+      "kind": "cover",
+      "layout_name": "Title Slide",
+      "title": "模板感知的学术幻灯片适配",
+      "subtitle": "示例研究：从论文证据到可编辑模板化演示",
+      "notes": "开场：本次汇报说明如何把论文内容组织进指定模板，并保留逐页证据定位。示例数据均为合成。",
+      "evidence": [{"anchor": "p.1 title/abstract", "claim": "示例论文主题", "type": "text"}],
+      "uncertainty": "示例数据为合成，仅用于演示流程。"
+    },
+    {
+      "id": "S02",
+      "kind": "claim",
+      "layout_hint": "Title and Content",
+      "title": "五折评估中 Method A 平均准确率达到 0.83",
+      "bullets": [
+        "Method A 0.83，基线 0.70",
+        "相对提升 **18.6%**",
+        "准备时间由 45 分钟降至 18 分钟"
+      ],
+      "notes": "结果上，Method A 的平均准确率为 0.83，基线为 0.70，相对提升 18.6%；准备时间由 45 分钟降至 18 分钟。",
+      "evidence": [
+        {"anchor": "p.1 Abstract", "claim": "准确率 0.83 vs 0.70，相对提升 18.6%", "type": "data"},
+        {"anchor": "p.1 §3 Results", "claim": "准备时间 45→18 分钟", "type": "data"}
+      ]
+    },
+    {
+      "id": "S03",
+      "kind": "figure",
+      "layout_name": "Picture with Caption",
+      "title": "五折准确率：Method A 持续高于基线",
+      "figure": {
+        "path": "assets/example_figure.png",
+        "caption": "Figure 1 | Accuracy across five evaluation folds.",
+        "source_ref": "p.1 Fig. 1",
+        "mode": "cover",
+        "focal": [0.5, 0.5]
+      },
+      "notes": "图 1 给出五折上的准确率，Method A 在每一折都高于基线。",
+      "evidence": [{"anchor": "p.1 Fig. 1", "claim": "五折准确率对比", "type": "figure"}]
+    }
+  ]
+}

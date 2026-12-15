@@ -1,0 +1,179 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/pgdeck/deck_plan.schema.json",
+  "title": "pgdeck deck plan v1.0",
+  "type": "object",
+  "required": ["slides"],
+  "properties": {
+    "schema_version": {"type": "string", "const": "1.0"},
+    "case_id": {"type": "string"},
+    "meta": {
+      "type": "object",
+      "properties": {
+        "title": {"type": "string"},
+        "subtitle": {"type": "string"},
+        "author": {"type": "string"},
+        "affiliation": {"type": "string"},
+        "date": {"type": "string"},
+        "language": {"type": "string"},
+        "audience": {"type": "string"},
+        "duration_min": {"type": "number"},
+        "slide_count_target": {"type": "integer", "minimum": 1},
+        "footer": {"type": "string"},
+        "page_numbers": {"type": "boolean"},
+        "cover_no_footer": {"type": "boolean"}
+      },
+      "additionalProperties": true
+    },
+    "source_refs": {"type": "object"},
+    "slides": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/definitions/slide"}
+    }
+  },
+  "additionalProperties": true,
+  "definitions": {
+    "bullet": {
+      "oneOf": [
+        {"type": "string"},
+        {
+          "type": "object",
+          "required": ["text"],
+          "properties": {
+            "text": {"type": "string"},
+            "level": {"type": "integer", "minimum": 0, "maximum": 4},
+            "emphasis": {"type": "boolean"},
+            "color": {"type": "string"},
+            "space_after_pt": {"type": "number"}
+          },
+          "additionalProperties": true
+        }
+      ]
+    },
+    "column": {
+      "type": "object",
+      "properties": {
+        "heading": {"type": "string"},
+        "bullets": {"type": "array", "items": {"$ref": "#/definitions/bullet"}}
+      },
+      "additionalProperties": true
+    },
+    "figure": {
+      "type": "object",
+      "required": ["path"],
+      "properties": {
+        "path": {"type": "string"},
+        "caption": {"type": "string"},
+        "source_ref": {"type": "string"},
+        "mode": {"type": "string", "enum": ["contain", "cover"]},
+        "focal": {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1}, "minItems": 2, "maxItems": 2},
+        "crop": {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1}, "minItems": 4, "maxItems": 4},
+        "alt": {"type": "string"}
+      },
+      "additionalProperties": true
+    },
+    "table": {
+      "type": "object",
+      "required": ["columns", "rows"],
+      "properties": {
+        "columns": {"type": "array", "items": {"type": "string"}},
+        "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+        "caption": {"type": "string"},
+        "source_ref": {"type": "string"},
+        "col_widths": {"type": "array", "items": {"type": "number"}},
+        "font_size": {"type": "number"},
+        "header": {"type": "boolean"},
+        "zebra": {"type": "boolean"}
+      },
+      "additionalProperties": true
+    },
+    "chart": {
+      "type": "object",
+      "required": ["series"],
+      "properties": {
+        "type": {"type": "string", "enum": ["column", "bar", "line", "pie", "scatter"]},
+        "categories": {"type": "array", "items": {"type": "string"}},
+        "series": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["values"],
+            "properties": {
+              "name": {"type": "string"},
+              "values": {"type": "array", "items": {"type": "number"}},
+              "x_values": {"type": "array", "items": {"type": "number"}}
+            },
+            "additionalProperties": true
+          }
+        },
+        "x_values": {"type": "array", "items": {"type": "number"}},
+        "title": {"type": "string"},
+        "x_axis": {"type": "string"},
+        "y_axis": {"type": "string"},
+        "caption": {"type": "string"},
+        "source_ref": {"type": "string"}
+      },
+      "additionalProperties": true
+    },
+    "metric": {
+      "type": "object",
+      "required": ["value", "label"],
+      "properties": {
+        "value": {"type": "string"},
+        "label": {"type": "string"},
+        "source_ref": {"type": "string"}
+      },
+      "additionalProperties": true
+    },
+    "evidence": {
+      "oneOf": [
+        {"type": "string"},
+        {
+          "type": "object",
+          "required": ["anchor"],
+          "properties": {
+            "anchor": {"type": "string"},
+            "claim": {"type": "string"},
+            "type": {"type": "string", "enum": ["text", "figure", "table", "data", "section", "other"]},
+            "quote": {"type": "string"}
+          },
+          "additionalProperties": true
+        }
+      ]
+    },
+    "slide": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "id": {"type": "string"},
+        "kind": {"type": "string"},
+        "layout_name": {"type": "string"},
+        "layout_hint": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+        "title": {"type": "string"},
+        "subtitle": {"type": "string"},
+        "bullets": {"type": "array", "items": {"$ref": "#/definitions/bullet"}},
+        "columns": {"type": "array", "items": {"$ref": "#/definitions/column"}, "minItems": 2, "maxItems": 2},
+        "figure": {"$ref": "#/definitions/figure"},
+        "table": {"$ref": "#/definitions/table"},
+        "chart": {"$ref": "#/definitions/chart"},
+        "metrics": {"type": "array", "items": {"$ref": "#/definitions/metric"}, "maxItems": 4},
+        "notes": {"type": "string"},
+        "evidence": {"type": "array", "items": {"$ref": "#/definitions/evidence"}},
+        "uncertainty": {"type": "string"},
+        "timing_s": {"type": "number"},
+        "derived_numbers": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {"type": "string"},
+              {"type": "object", "properties": {"value": {"type": "string"}, "derivation": {"type": "string"}}}
+            ]
+          }
+        },
+        "no_footer": {"type": "boolean"}
+      },
+      "additionalProperties": true
+    }
+  }
+}

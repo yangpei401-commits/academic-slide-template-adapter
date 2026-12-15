@@ -1,0 +1,142 @@
+# `deck_plan.json` schema (v1.0)
+
+The plan is the only hand-authored input to `build`. It is a JSON object; paths inside resolve relative to the plan file's directory (or are absolute). See `templates/deck_plan.schema.json` for the machine-readable schema and `templates/example_plan.json` for an illustrative skeleton.
+
+## Top level
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema_version` | string | `"1.0"` |
+| `case_id` | string | Copy from `case.json` (used by `result.json`) |
+| `meta` | object | Deck-wide metadata (see below) |
+| `slides` | array | Ordered slide plans (one entry per slide) |
+| `source_refs` | object | Optional: `{"paper": "Author et al., 2025, Journal", "materials": [...]}` — only from actual source text |
+| `_notes` | string | Optional author note (ignored by build) |
+
+## `meta`
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `title` | string | — | Deck title (used for cover if cover.title is empty) |
+| `subtitle` | string | null | Cover subtitle |
+| `author`, `affiliation`, `date` | string | null | Cover metadata; also used by a cover slide with no explicit `subtitle` |
+| `language` | string | — | `"zh"` / `"en"` / other BCP-47; match the task |
+| `audience` | string | null | Recorded in notes/speaker notes; informs tone |
+| `duration_min` | number | null | Talk duration; used to suggest per-slide timings in `speaker_notes.md` |
+| `slide_count_target` | integer | null | Fixed slide count from `case.json`/`task.md`; audit fails if deck differs |
+| `footer` | string | `""` | Footer text on non-cover slides (short, consistent) |
+| `page_numbers` | boolean | `true` | Add slide-number field on non-cover slides |
+| `cover_no_footer` | boolean | `true` | Skip footer/number on cover |
+| `footer`/`page_numbers` are placed using the layout's latent `ftr`/`sldNum` placeholder geometry when present, otherwise a bottom-margin default |
+
+## `slides[]` — common fields
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `id` | string | recommended | e.g. `S01` (stable id in evidence map) |
+| `kind` | string | yes | `cover`, `agenda`, `claim` (problem/gap), `method`, `results`, `figure`, `table`, `chart`, `metrics`, `limitations`, `conclusion`, `reference`, `section`, `two_col`, `content`, `quote` |
+| `layout_name` | string | no | Exact template layout name (highest priority in layout matching) |
+| `layout_hint` | string or array | no | Keyword/name hints (e.g. `"Two Content"`, `"Picture with Caption"`, `"Two Content / 两栏"`) |
+| `title` | string | content slides | Action title (the takeaway). Cover may omit and use `meta.title` |
+| `subtitle` | string | no | Cover/section subtitle |
+| `bullets` | array | no | Strings or `{"text", "level": 0-4, "emphasis": bool, "color": "#RRGGBB" or theme token}`. Supports `**bold**` inline markers |
+| `columns` | array[2] | no | `[{"heading": "...", "bullets": [...]}, {...}]` — fills two content placeholders on two-column layouts, else two side-by-side textboxes |
+| `figure` | object | no | See below |
+| `table` | object | no | See below |
+| `chart` | object | no | See below |
+| `metrics` | array | no | `[{"value": "0.83", "label": "...", "source_ref": "p.3 §4"}]` — 2–4 cards |
+| `notes` | string | content slides | Speaker script (40–90 words / ~80–160 Chinese chars) |
+| `evidence` | array | content slides | `[{"anchor": "p.4 Fig. 2", "claim": "...", "type": "text|figure|table|data", "quote": "optional verbatim"}]` |
+| `uncertainty` | string | no | Caveat to state aloud; copied into notes and `result.json` |
+| `timing_s` | number | no | Explicit timing override for speaker notes |
+| `derived_numbers` | array | no | `[{"value": "18.6%", "derivation": "..."}]` — numbers intentionally computed from source numbers; auditor accepts them as declared-derived |
+| `no_footer` | boolean | no | Skip footer/page number on this slide |
+
+### `figure`
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `path` | string | required | Image file (PNG/JPG; SVG/WMF if backend supports). Relative to plan file |
+| `caption` | string | recommended | e.g. `"Figure 1 \| Accuracy across five folds."` (keep original paper number) |
+| `source_ref` | string | recommended | e.g. `"p.5 Fig. 1"`; appended to caption if not already present |
+| `mode` | `"cover"` or `"contain"` | `"cover"` when using a picture placeholder, else `"contain"` | `cover` fills the container by cropping (never stretching); `contain` letterboxes inside the container |
+| `focal` | `[x, y]` in 0..1 | `[0.5, 0.5]` | Crop focus for `cover` (e.g. `[0.2, 0.5]` keeps the left side) |
+| `crop` | `[l, t, r, b]` fractions | null | Extra crop applied after the cover/contain fit |
+| `alt` | string | null | Accessibility description (not yet written to XML by the builder; keep for notes) |
+
+Placement logic: PICTURE placeholder → placeholder-linked `p:pic` (geometry inherited); OBJECT/BODY placeholder without bullets → placeholder-linked `p:pic` if possible; bullets + single full-width content placeholder → bullets textbox left (38%) + picture right (62%) with a logged fallback; bullets + two content placeholders → left placeholder text, right placeholder geometry picture; caption goes to the layout's remaining body placeholder (e.g. Picture with Caption) or a small textbox under the figure.
+
+### `table`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `columns` | array[string] | Header cells |
+| `rows` | array[array[string]] | Body cells |
+| `caption`, `source_ref` | string | Caption line under the table |
+| `col_widths` | array[number] | Relative column weights (auto-derived from text length if omitted) |
+| `font_size` | number | Base size (ladder 14→10 pt by default) |
+| `header` | boolean | Header row styled with theme `accent1` and contrast-picked text |
+| `zebra` | boolean | Light `lt2` banding on alternating rows (default true) |
+
+Tables are native editable PPTX tables. The builder estimates row heights from text wrapping and shrinks font along the ladder before flagging overflow.
+
+### `chart`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `type` | `"column" \| "bar" \| "line" \| "pie" \| "scatter"` | Native editable chart |
+| `categories` | array[string] | Category labels (not scatter) |
+| `series` | array[`{"name", "values": [numbers]}`] | Scatter supports optional `"x_values"` per series or `"x_values"` at chart level |
+| `x_values` | array[numbers] | Scatter x values |
+| `title`, `x_axis`, `y_axis` | string | Optional chart/axis titles |
+| `caption`, `source_ref` | string | Caption under the chart |
+
+Charts are created with `python-pptx` + XlsxWriter (embedded workbook); theme colors apply. If chart creation fails (missing dependency or bad data), the build logs `chart_failed` and the rest of the deck continues.
+
+## Layout matching (how `build` chooses a layout)
+
+1. `layout_name` exact match (case/spacing-insensitive) → score +1000.
+2. `layout_hint` exact/partial name matches → +300/+120.
+3. Kind-specific synonyms (English + Chinese) matched against layout names.
+4. Placeholder compatibility: content slides need a content-capable placeholder; cover prefers title+subtitle; figure prefers a PICTURE placeholder; two_col prefers two content placeholders; vertical/blank layouts are penalized.
+5. Best score wins; `build_report.json` lists the chosen layout, score, reasons and top candidates. If the result is wrong, set `layout_name` explicitly from `template_report.json` — do not edit the template.
+
+## Evidence and numeric rules
+
+- Anchor format: free text containing at least one of `p.N` / `page N` / `第N页` and/or `Fig. N` / `Table N` / `图N` / `表N`, optionally `§section`.
+- Audit parses the page and labels; page must be within the document page count; figure/table labels must exist in the extracted caption index (when captions were found).
+- If you add `"quote"`, audit checks it verbatim (whitespace-normalized, case-insensitive) against the extracted source text.
+- Visible numbers on slides (title, bullets, table cells, metrics, captions) are compared with the source text. A number that is genuinely derived (difference, percentage) goes in `derived_numbers` with a `derivation` explanation; otherwise fix it.
+
+## Skeleton to copy
+
+```json
+{
+  "schema_version": "1.0",
+  "case_id": "<from case.json>",
+  "meta": {
+    "title": "<deck title>",
+    "subtitle": "<cover subtitle>",
+    "author": "<authors>", "affiliation": "<affiliation>", "date": "<year>",
+    "language": "zh", "audience": "<audience>", "duration_min": 10,
+    "slide_count_target": 12,
+    "footer": "<short footer>", "page_numbers": true
+  },
+  "slides": [
+    {
+      "id": "S01", "kind": "cover",
+      "title": "<title>", "subtitle": "<subtitle>",
+      "notes": "<spoken opening>",
+      "evidence": [{"anchor": "p.1 title/abstract", "claim": "paper title and topic", "type": "text"}],
+      "uncertainty": "<if any>"
+    },
+    {
+      "id": "S02", "kind": "claim", "layout_hint": "Title and Content",
+      "title": "<takeaway claim>",
+      "bullets": ["<point 1 with **key number**>", "<point 2>", "<point 3>"],
+      "notes": "<spoken script>",
+      "evidence": [{"anchor": "p.2 §1", "claim": "<claim>", "type": "text"}]
+    }
+  ]
+}
+```
