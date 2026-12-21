@@ -2,6 +2,36 @@
 
 All notable changes to `academic-slide-template-adapter` (pgdeck). Dates are local build dates; all results quoted here are from synthetic local self-tests, not benchmark scores.
 
+## [1.2.0] — 2026-12-21
+
+### Added
+- **Bootstrap and routing**: `init` (doctor + extract-source + inspect-template + template-lint + draft-plan + autofix + validate-plan, parses constraints from `case.json`/`task.md`), `draft-plan`, `plan-autofix`, `route`, `template-lint`, and `pipeline --mode auto|build|inplace` + `--draft-plan` + `--slides`/`--language`; pipeline writes `template_brief.json` + `template_lint.json` and reports mode/route/elapsed.
+- **Template lint** (`template_lint.json/.md`): layouts/masters/theme stats, layouts without title/content, duplicate placeholder idx, missing picture placeholder, theme font/color gaps, unusual aspect, latent footer geometry; `docs/template-authoring.md` explains fixes.
+- **Multi-figure slides**: `figures` (1–6, 2–6 placed) + `figure_grid`/`figures_layout` (`[cols, rows]`, `"2x1"`, column count); per-figure caption band + alt text; validate-plan/build support; evidence map includes `exhibits.figures`.
+- **Vector/raster asset normalisation**: SVG/EMF/WMF via cairosvg/inkscape/LibreOffice/ImageMagick/rsvg-convert; PDF via pdftoppm; CMYK/YCbCr/LAB/I;16/F/1/huge/TIFF/BMP → RGB PNG; conversion cache; unconvertible vector skipped with `figure_skipped` warning; logged as `asset_converted`.
+- **Chart fallback**: native chart failure → matplotlib PNG (`chart_fallback` `matplotlib_png`) → native table (`native_table`); chart font follows theme minor Latin when supported.
+- **Source breadth**: `.csv/.tsv` and `.xlsx/.xlsm` tables (openpyxl or raw XML fallback) in `tables_data`/`tables`; `.potm` templates recognised; Poppler-only caption crops via `pdftotext -bbox-layout` + `pdftoppm` + Pillow (`method: poppler_bbox`, `dpi: 220`, `bbox_pt`); tesseract OCR for scanned PDFs with adaptive `eng`/`chi_sim` selection (`ocr_pages`, warning).
+- **Contract robustness**: Chinese/English alias keys, nested list-of-dicts, `/app/output/...` absolute targets, typed placeholders (`<int>/<float>/<bool>/<list>`) coercion, literal preservation, selected artifact copies; standard aliases in `result.json` (`main_result`, `evidence`, `rendering`, `files`, `template`, `audit`); `output_manifest.json` with sha256 of every delivered file; `verify-output --strict`.
+- **Deeper audit**: `chart_data_mismatch` (native chart series values checked against source), content-quality warnings (`plan_is_draft`, `draft_placeholder_left`, `narrative_missing_cover`, `narrative_missing_conclusion`, `narrative_thin`, `title_too_long`, `bullet_density_high`, `bullet_too_long`, `notes_too_short`, `notes_draft_placeholder`, `language_mismatch`, `timing_dense`, `timing_sparse`), `content_quality` block in `audit_report.json`; quote checks mark `quote_verified: null` when no source text is available; audit uses the same resolved theme font files as build when available.
+- **Renderer/PDF improvements**: `environment/resources.yaml` harvesting of tool paths and command templates (`{in}/{output}/{outdir}`, `$IN/$OUT/...`), custom command templates tried before built-in guesses, `render_report` records renderer `source`/`cmd_template`/helper attempts, `mock_preview` auto-detection for synthetic `mock_render.py`, edge-clipping via `pdftotext -bbox` when available; `render` CLI exits 1 on `failed`.
+- **Error handling**: `ERROR_CODES` registry and `suggest_fix` hints in fatal JSON; top-level catch writes `work/error_report.json` and structured `E_INTERNAL`; `--quiet`/`PGDECK_QUIET`; missing plan → `E_NOT_FOUND`, invalid plan → `E_PLAN_INVALID`.
+- **Language/typography**: `a:rPr@lang/@altLang` set on slide and notes runs for `zh-CN`/`en-US`; theme font consistency in audit; table/chart styling improvements retained/extended.
+- **Tests and assets**: `selftest --full` (28 checks: adds template-lint, draft-plan, multi-figure, vector skip, chart fallback/mismatch, Chinese/nested/absolute contract, non-ASCII path, Python 3.9 syntax); `benchmark` (synthetic naive baseline vs pgdeck, `benchmark.json/.md`, explicitly not a platform score); JSON Schemas (`result`, `audit_report`, `render_report`, `starting_deck`, `contract_fill`); `templates/contracts/example_contract.json`; `examples/synthetic_source.md` + `examples/synthetic_case.json`; `docs/design.md`, `docs/related-work.md`, `docs/template-authoring.md`; `references/error-codes.md`; updated `SKILL.md`, README, references.
+
+### Fixed
+- JSON round-trip key-type bug in `_base_sizes` (`titleStyle`/`bodyStyle` level `1` vs `"1"`): templates with a 44 pt master title style are now respected instead of silently falling back to 32 pt (surfaced by the benchmark).
+- Audit/build font-metric mismatch that could report false `title_wraps`/`text_overflow` when build used resolved font files and audit used heuristics.
+- `inplace` / `build` temp directories now use `make_temp_dir` (normal permissions) instead of `tempfile.mkdtemp`, avoiding Windows sandbox ACL `PermissionError` on `os.listdir`.
+- `convert` is no longer treated as ImageMagick on Windows (`convert.exe` is a system tool).
+- OCR language list adapts to installed tesseract packs (local environment had only `eng`).
+- `extract.py` `.potm` recognition and `ooxml.is_potx` template-content-type handling.
+- Quote verification no longer false-fails when `audit` is run without a source manifest.
+- `selftest` mock render no longer fails `pdf_image_missing` when pypdf is installed (`mock_preview: true`).
+
+### Schema versions
+- Audit `pgdeck-audit/1.2`, render `pgdeck-render/1.2`, result `pgdeck-result/1.2`, starting deck unchanged (`pgdeck-starting-deck/1.1`), source manifest `pgdeck-source/1.1`. Package version `1.2.0`.
+- Local synthetic validation: `selftest` 20/20 (~2.7 s), `selftest --full` 28/28 (~3.8 s), legacy 8-slide pipeline audit `pass` (0 fail/0 warn), 6-slide synthetic benchmark audit 0 fail (pgdeck) vs 9 fail (naive baseline). No real platform score is produced by these tools.
+
 ## [1.1.0] — 2026-12-15
 
 ### Added

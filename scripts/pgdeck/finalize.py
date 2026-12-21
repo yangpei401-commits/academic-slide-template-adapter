@@ -65,6 +65,7 @@ def _evidence_map(plan, audit, case_id):
                 "quote_verified": ver.get("quote_verified") if ver else None,
             })
         fig = sp.get("figure") or {}
+        figs_list = sp.get("figures") or []
         tab = sp.get("table") or {}
         ch = sp.get("chart") or {}
         out_slides.append({
@@ -73,6 +74,8 @@ def _evidence_map(plan, audit, case_id):
             "layout_used": asl.get("layout_name"),
             "exhibits": {
                 "figure": ({"caption": fig.get("caption"), "source_ref": fig.get("source_ref"), "path": fig.get("path")} if fig else None),
+                "figures": [{"caption": f.get("caption"), "source_ref": f.get("source_ref"), "path": f.get("path")}
+                            for f in figs_list if isinstance(f, dict)] or None,
                 "table": ({"caption": tab.get("caption"), "source_ref": tab.get("source_ref")} if tab else None),
                 "chart": ({"caption": ch.get("caption"), "source_ref": ch.get("source_ref"), "title": ch.get("title")} if ch else None),
             },
@@ -177,7 +180,54 @@ PLACEHOLDER_RE = re.compile(r"^<[^<>]+>$")
 
 
 def _norm_key(k) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", str(k).lower()).strip("_")
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "_", str(k).lower()).strip("_")
+
+
+def _target_rel(target: str, ctx: dict, out_dir: str | None = None) -> str:
+    """Normalise a contract file target to a path relative to the output directory."""
+    t = _resolve_target_target(target, ctx).strip()
+    t = t.replace("\\", "/")
+    if out_dir:
+        od = os.path.abspath(out_dir).replace("\\", "/").rstrip("/")
+        if t.startswith(od + "/"):
+            t = t[len(od) + 1:]
+    for pref in ("/app/output/", "app/output/", "/output/", "output/", "outputs/", "./"):
+        if t.startswith(pref):
+            t = t[len(pref):]
+    return t.lstrip("/")
+
+
+def _coerce_placeholder(mapped, placeholder: str):
+    """Coerce a mapped value to match a typed placeholder such as <int>, <bool>, <list>."""
+    ph = (placeholder or "").lower()
+    try:
+        if any(w in ph for w in ("<int", "<number", "count", "页数", "integer")):
+            if isinstance(mapped, bool):
+                return int(mapped)
+            if isinstance(mapped, (int, float)):
+                return int(mapped)
+            if isinstance(mapped, str) and re.match(r"^\s*-?\d+\s*$", mapped):
+                return int(mapped)
+        if any(w in ph for w in ("<float", "<num")):
+            if isinstance(mapped, (int, float)):
+                return float(mapped)
+            if isinstance(mapped, str) and re.match(r"^\s*-?\d+(\.\d+)?\s*$", mapped):
+                return float(mapped)
+        if any(w in ph for w in ("<bool", "true|false", "yes|no")):
+            if isinstance(mapped, bool):
+                return mapped
+            if isinstance(mapped, str) and mapped.strip().lower() in ("true", "yes", "1", "ok", "success"):
+                return True
+            if isinstance(mapped, str) and mapped.strip().lower() in ("false", "no", "0"):
+                return False
+        if "<list" in ph or "<array" in ph:
+            if isinstance(mapped, list):
+                return mapped
+            if mapped is not None and not isinstance(mapped, dict):
+                return [mapped]
+    except Exception:
+        pass
+    return mapped
 
 
 def _looks_path(s: str) -> bool:
@@ -219,7 +269,7 @@ def _resolve_target_target(target: str, ctx: dict) -> str:
 
 
 def _contract_missing_paths(contract, result, prefix=None):
-    """Return dotted paths of contract leaves missing from result (recursive)."""
+    """Return dotted paths of contract dict/list leaves missing from result (recursive)."""
     missing = []
     if isinstance(contract, dict):
         if not isinstance(result, dict):
@@ -230,6 +280,18 @@ def _contract_missing_paths(contract, result, prefix=None):
                 missing.append(kp)
             elif isinstance(v, dict):
                 missing += _contract_missing_paths(v, result.get(k), kp)
+            elif isinstance(v, list):
+                rv = result.get(k)
+                for i, item in enumerate(v):
+                    if isinstance(item, dict):
+                        if not isinstance(rv, list) or i >= len(rv) or not isinstance(rv[i], dict):
+                            missing.append(f"{kp}[{i}]")
+                        else:
+                            for kk in item.keys():
+                                if kk not in rv[i]:
+                                    missing.append(f"{kp}[{i}].{kk}")
+                    elif isinstance(item, str) and not isinstance(rv, list):
+                        missing.append(f"{kp}[{i}]")
         return missing
     if isinstance(contract, list):
         for i, item in enumerate(contract):
@@ -239,6 +301,8 @@ def _contract_missing_paths(contract, result, prefix=None):
                     missing.append(kp)
                 else:
                     for k, v in item.items():
+                        if k == "path" and isinstance(v, str) and _looks_path(v):
+                            continue
                         if k not in result:
                             missing.append(f"{kp}.{k}")
                         elif isinstance(v, dict):
@@ -249,6 +313,29 @@ def _contract_missing_paths(contract, result, prefix=None):
 def finalize(case_path: str | None, plan_path: str | None, pptx_path: str, pdf_path: str | None,
              previews_dir: str | None, work_dir: str, out_dir: str) -> dict:
     ensure_dir(out_dir)
+    # Remove only canonical artifacts this tool regenerates, so stale copies from a previous
+    # run cannot masquerade as current deliverables. Unrelated files are left untouched.
+    same_as_work = os.path.abspath(out_dir) == os.path.abspath(work_dir or "")
+    if not same_as_work:
+        for rel in ("deck.pptx", "deck.pdf", "page_evidence_map.json", "page_evidence_map.md", "speaker_notes.md",
+                    "change_log.json", "run_log.jsonl", "result.json", "output_manifest.json",
+                    "template_report.json", "template_report.md", "template_brief.md", "template_brief.json",
+                    "audit_report.json", "audit_report.md", "render_report.json", "render_report.md",
+                    "selftest_report.json", "selftest_report.md"):
+            try:
+                fp = os.path.join(out_dir, rel)
+                if os.path.exists(fp):
+                    os.remove(fp)
+            except Exception:
+                pass
+    pdir_old = os.path.join(out_dir, "previews")
+    if not same_as_work and os.path.isdir(pdir_old):
+        try:
+            for fn in os.listdir(pdir_old):
+                if fn.lower().endswith(".png"):
+                    os.remove(os.path.join(pdir_old, fn))
+        except Exception:
+            pass
     case = read_json(case_path) if case_path else None
     plan = read_json(plan_path) if plan_path else None
     audit = read_json(os.path.join(work_dir, "audit_report.json"))
@@ -447,67 +534,109 @@ def finalize(case_path: str | None, plan_path: str | None, pptx_path: str, pdf_p
         "audit_report": deliverables.get("audit_report"),
         "render_report": deliverables.get("render_report"),
         "output_contract_preserved": output_contract is not None,
+        "main_result": {
+            "deck": deliverables.get("pptx"), "pdf": deliverables.get("pdf"),
+            "slide_count": slide_count, "status": status, "summary": summary_text,
+        },
+        "evidence": {"verification": (audit or {}).get("evidence"), "map": deliverables.get("page_evidence_map")},
+        "rendering": {"status": r_status, "pages": (render or {}).get("pages"),
+                      "page_count_match": page_match, "pdf": deliverables.get("pdf")},
+        "files": deliverables,
+        "template": {"report": deliverables.get("template_report"),
+                     "compliance": {**(audit or {}).get("template_compliance", {}),
+                                    "audit_overall": (audit or {}).get("overall"),
+                                    "audit_counts": (audit or {}).get("counts")}},
+        "audit": {"report": deliverables.get("audit_report"), "counts": (audit or {}).get("counts"),
+                  "overall": (audit or {}).get("overall")},
     }
-    # alias pool = standard fields + common alternate names
+    # alias pool = standard fields + common alternate names (English and Chinese contract keys)
     alias_values = {
         "artifacts": deliverables, "outputs": deliverables, "output_files": deliverables,
+        "files": deliverables, "file_list": deliverables, "deliverable_files": deliverables,
         "deck": deliverables.get("pptx"), "presentation": deliverables.get("pptx"),
         "evidence": std["evidence_verification"],
         "evidence_map": deliverables.get("page_evidence_map"),
         "notes": deliverables.get("speaker_notes"),
         "template_report_path": deliverables.get("template_report"),
+        "main_result": std["main_result"], "primary_result": std["main_result"], "primary_output": std["main_result"],
+        "result": std, "final_result": std["main_result"], "output": std["main_result"],
+        "report": std["audit"],
+        "rendering": std["rendering"], "render": std["rendering"], "export": std["rendering"],
+        "template": std["template"], "audit": std["audit"],
+        # Chinese aliases
+        "主结果": std["main_result"], "结果": std["main_result"], "最终结果": std["main_result"],
+        "交付物": deliverables, "产物": deliverables, "文件清单": deliverables, "输出文件": deliverables,
+        "演示文稿": deliverables.get("pptx"), "幻灯片": deliverables.get("pptx"), "ppt": deliverables.get("pptx"),
+        "证据": std["evidence_verification"], "证据映射": deliverables.get("page_evidence_map"),
+        "讲稿": deliverables.get("speaker_notes"), "演讲者备注": deliverables.get("speaker_notes"), "备注": deliverables.get("speaker_notes"),
+        "模板报告": deliverables.get("template_report"), "审计报告": deliverables.get("audit_report"),
+        "渲染报告": deliverables.get("render_report"), "变更记录": std["change_log"],
+        "来源": std["sources"], "不确定性": std["uncertainty"], "限制": std["limitations"],
+        "案例编号": std["case_id"], "案例id": std["case_id"], "状态": std["status"], "摘要": std["summary"],
+        "页数": std["slide_count"], "幻灯片数量": std["slide_count"], "目标页数": std["slide_count_target"],
+        "渲染状态": std["render_check"], "渲染": std["rendering"], "报告": std["audit"],
     }
     lookup_pool = {**std, **alias_values}
     norm_pool = {_norm_key(k): v for k, v in lookup_pool.items()}
+    if "" in norm_pool:
+        norm_pool.pop("", None)
 
     def _lookup(key_hint, placeholder=None):
         lk = _norm_key(key_hint)
         if lk and lk in norm_pool and norm_pool[lk] is not None:
             return norm_pool[lk]
+        # Chinese/multilingual substring heuristics (key hints may be phrases like "可编辑PPTX路径")
+        raw = str(key_hint or "")
+        lk2 = (lk or "")
+        joined = raw + " " + lk2
         ph = (placeholder or "").lower()
-        wants_path = any(w in ph for w in ("path", "/", ".json", ".pptx", ".pdf", "file")) or (
-            "path" in lk or "file" in lk)
-        if "slide" in lk and "target" in lk:
+        wants_path = any(w in ph for w in ("path", "/", ".json", ".pptx", ".pdf", "file", "路径", "文件")) or (
+            "path" in lk2 or "file" in lk2 or "路径" in joined or "文件" in joined or "链接" in joined)
+        if "slide" in lk2 and "target" in lk2 or "目标页数" in joined:
             return std["slide_count_target"]
-        if "slide" in lk and ("count" in lk or "number" in lk):
+        if ("slide" in lk2 and ("count" in lk2 or "number" in lk2)) or "页数" in joined or "幻灯片数量" in joined:
             return std["slide_count"]
-        if "case" in lk:
+        if "case" in lk2 or "案例编号" in joined or "案例id" in joined or "caseid" in lk2:
             return std["case_id"]
-        if "status" in lk:
+        if "status" in lk2 or "状态" in joined:
+            if "render" in lk2 or "渲染" in joined:
+                return std["render_check"].get("status")
             return std["status"]
-        if "summary" in lk or "overview" in lk or "description" in lk:
+        if "summary" in lk2 or "overview" in lk2 or "description" in lk2 or "摘要" in joined or "说明" in joined:
             return std["summary"]
-        if "pptx" in lk or "deck" in lk or "presentation" in lk:
-            return deliverables.get("pptx") if wants_path else std["deliverables"]
-        if "pdf" in lk:
+        if "pptx" in lk2 or "deck" in lk2 or "presentation" in lk2 or "演示" in joined or "幻灯片" in joined or "ppt" in lk2:
+            return deliverables.get("pptx") if (wants_path or "path" in lk2 or "路径" in joined) else std["main_result"]
+        if "pdf" in lk2:
             return deliverables.get("pdf")
-        if "evidence" in lk:
-            if "verification" in lk or "summary" in lk:
+        if "evidence" in lk2 or "证据" in joined:
+            if "verification" in lk2 or "summary" in lk2 or "验证" in joined:
                 return std["evidence_verification"]
             return deliverables.get("page_evidence_map")
-        if "note" in lk or "script" in lk:
+        if "note" in lk2 or "script" in lk2 or "讲稿" in joined or "备注" in joined:
             return deliverables.get("speaker_notes")
-        if "render" in lk:
+        if "render" in lk2 or "渲染" in joined or "export" in lk2:
             return deliverables.get("render_report") if wants_path else std["render_check"]
-        if "audit" in lk:
-            return (deliverables.get("audit_report") if wants_path or "report" in lk else std["template_compliance"])
-        if "template" in lk:
-            if wants_path or "report" in lk and "compliance" not in lk:
+        if "audit" in lk2 or "审计" in joined:
+            return (deliverables.get("audit_report") if wants_path or "report" in lk2 or "报告" in joined else std["template_compliance"])
+        if "template" in lk2 or "模板" in joined:
+            if wants_path or (("report" in lk2 or "报告" in joined) and "compliance" not in lk2 and "合规" not in joined):
                 return deliverables.get("template_report")
             return std["template_compliance"]
-        if "change" in lk:
+        if "change" in lk2 or "变更" in joined or "修改记录" in joined:
             return std["change_log"]
-        if "source" in lk:
+        if "source" in lk2 or "来源" in joined:
             return std["sources"]
-        if "uncertain" in lk:
+        if "uncertain" in lk2 or "不确定" in joined:
             return std["uncertainty"]
-        if "limitation" in lk or "caveat" in lk:
+        if "limitation" in lk2 or "caveat" in lk2 or "限制" in joined:
             return std["limitations"]
-        if "preview" in lk or "png" in lk:
+        if "preview" in lk2 or "png" in lk2 or "预览" in joined:
             return std["previews"]
-        if any(w in lk for w in ("deliverable", "artifact", "output_file", "outputs", "files")):
+        if "main" in lk2 or "primary" in lk2 or "主结果" in joined or "最终结果" in joined:
+            return std["main_result"]
+        if any(w in lk2 for w in ("deliverable", "artifact", "output_file", "outputs", "files")) or "交付" in joined or "产物" in joined or "文件清单" in joined:
             return std["deliverables"]
-        if "path" in lk or "file" in lk:
+        if "path" in lk2 or "file" in lk2 or "路径" in joined or "文件" in joined:
             # generic path placeholder: first existing deliverable path
             for dk in ("pptx", "pdf", "page_evidence_map", "speaker_notes", "audit_report", "template_report", "render_report"):
                 if deliverables.get(dk):
@@ -530,6 +659,7 @@ def finalize(case_path: str | None, plan_path: str | None, pptx_path: str, pdf_p
                 if isinstance(x, str) and PLACEHOLDER_RE.match(x.strip()):
                     mapped = _lookup(key_hint, x)
                     if mapped is not None and not isinstance(mapped, (dict, list)):
+                        mapped = _coerce_placeholder(mapped, x)
                         filled_paths.append(f"{path}[{i}]")
                         out.append(mapped)
                         continue
@@ -543,6 +673,7 @@ def finalize(case_path: str | None, plan_path: str | None, pptx_path: str, pdf_p
             if PLACEHOLDER_RE.match(s):
                 mapped = _lookup(key_hint, s)
                 if mapped is not None:
+                    mapped = _coerce_placeholder(mapped, s)
                     filled_paths.append(path)
                     return mapped
                 unresolved.append(f"{path} ({s})")
@@ -597,14 +728,13 @@ def finalize(case_path: str | None, plan_path: str | None, pptx_path: str, pdf_p
     for key, target in _iter_contract_paths(output_contract):
         if not target:
             continue
-        target = _resolve_target_target(target, ctx_path)
-        if PLACEHOLDER_RE.match(target.strip()) or re.search(r"<[^<>]+>", target):
-            contract_map.append({"contract": target, "unresolved": True, "key": key})
+        resolved_target = _resolve_target_target(target, ctx_path)
+        if PLACEHOLDER_RE.match(resolved_target.strip()) or re.search(r"<[^<>]+>", resolved_target):
+            contract_map.append({"contract": resolved_target, "unresolved": True, "key": key})
             continue
-        target_rel = target.lstrip("/\\").replace("\\", "/")
-        for pref in ("output/", "outputs/"):
-            if target_rel.startswith(pref):
-                target_rel = target_rel[len(pref):]
+        target_rel = _target_rel(target, ctx_path, out_dir)
+        original_target = target
+        target = target_rel
         # skip absolute-looking system paths outside the output package
         if re.match(r"^[A-Za-z]:/", target_rel):
             continue
@@ -637,10 +767,24 @@ def finalize(case_path: str | None, plan_path: str | None, pptx_path: str, pdf_p
     result["deliverables"] = deliverables
     result["contract_file_mapping"] = contract_map
     write_json(os.path.join(out_dir, "result.json"), result)
+    # output manifest (sha256 of every delivered file; useful for independent re-checks)
+    manifest = []
+    for dp, dn, fn in os.walk(out_dir):
+        dn[:] = sorted(d for d in dn if d not in ("__pycache__",))
+        for f in sorted(fn):
+            if f == "output_manifest.json":
+                continue
+            fp = os.path.join(dp, f)
+            rel = os.path.relpath(fp, out_dir).replace("\\", "/")
+            manifest.append({"path": rel, "bytes": os.path.getsize(fp), "sha256": sha256_file(fp)})
+    write_json(os.path.join(out_dir, "output_manifest.json"), {
+        "schema_version": "pgdeck-output-manifest/1.0", "generated_at": now_iso(),
+        "case_id": case_id, "status": status, "files": manifest,
+    })
     return result
 
 
-def verify_output(out_dir: str, case_path: str | None = None) -> dict:
+def verify_output(out_dir: str, case_path: str | None = None, strict: bool = False) -> dict:
     checks = []
     failures = []
     warnings = []
@@ -649,6 +793,11 @@ def verify_output(out_dir: str, case_path: str | None = None) -> dict:
         checks.append({"name": name, "ok": bool(ok), "detail": detail})
         if not ok:
             failures.append(f"{name}: {detail}" if detail else name)
+
+    def warning(msg):
+        warnings.append(msg)
+        if strict:
+            failures.append(f"(strict) {msg}")
 
     res_path = os.path.join(out_dir, "result.json")
     check("result.json exists", os.path.exists(res_path), res_path)
@@ -674,10 +823,7 @@ def verify_output(out_dir: str, case_path: str | None = None) -> dict:
         missing = []
         for item in contract:
             if isinstance(item, str) and _looks_path(item):
-                p = _resolve_target_target(item, contract_ctx).lstrip("/").replace("\\", "/")
-                for pref in ("output/", "outputs/"):
-                    if p.startswith(pref):
-                        p = p[len(pref):]
+                p = _target_rel(item, contract_ctx, out_dir)
                 if not os.path.exists(os.path.join(out_dir, p)):
                     missing.append(item)
             elif isinstance(item, str) and item in ("status", "deliverables", "page_evidence_map", "sources", "uncertainty", "limitations"):
@@ -686,32 +832,40 @@ def verify_output(out_dir: str, case_path: str | None = None) -> dict:
             elif isinstance(item, dict):
                 for k, v in item.items():
                     if isinstance(v, str) and _looks_path(v):
-                        p = _resolve_target_target(v, contract_ctx).lstrip("/").replace("\\", "/")
-                        for pref in ("output/", "outputs/"):
-                            if p.startswith(pref):
-                                p = p[len(pref):]
+                        p = _target_rel(v, contract_ctx, out_dir)
                         if not os.path.exists(os.path.join(out_dir, p)):
                             missing.append(f"{k}:{v}")
-                    elif k not in result:
+                    elif k not in result and k != "path":
                         missing.append(k)
         check("output_contract items satisfied", not missing, f"missing={missing}")
         contract_paths = list(_iter_contract_paths(contract))
     else:
         contract_paths = []
     for k, p in contract_paths:
-        pr = _resolve_target_target(p, contract_ctx).lstrip("/").replace("\\", "/")
-        for pref in ("output/", "outputs/"):
-            if pr.startswith(pref):
-                pr = pr[len(pref):]
+        pr = _target_rel(p, contract_ctx, out_dir)
         if "<" in pr and ">" in pr:
-            warnings.append(f"contract path has unresolved placeholder: {p}")
+            warning(f"contract path has unresolved placeholder: {p}")
             continue
         if re.search(r"\.(pptx|pdf|png|json|md|csv|txt)$", pr, re.I) and not re.match(r"^[A-Za-z]:/", pr):
             if not os.path.exists(os.path.join(out_dir, pr)):
-                warnings.append(f"contract path not found (may be descriptive): {p}")
+                warning(f"contract path not found (may be descriptive): {p}")
     cf = result.get("contract_fill") or {}
     if cf.get("unresolved"):
-        warnings.append(f"contract placeholders unresolved: {cf['unresolved'][:6]}")
+        warning(f"contract placeholders unresolved: {cf['unresolved'][:6]}")
+    # output manifest integrity
+    man_path = os.path.join(out_dir, "output_manifest.json")
+    if os.path.exists(man_path):
+        man = read_json(man_path) or {}
+        bad = []
+        for f in man.get("files", []):
+            fp = os.path.join(out_dir, f.get("path", ""))
+            if not os.path.exists(fp):
+                bad.append(f.get("path"))
+            elif f.get("sha256") and sha256_file(fp) != f.get("sha256"):
+                bad.append(f.get("path") + " (sha mismatch)")
+        check("output_manifest files intact", not bad, f"bad={bad[:6]}")
+    else:
+        warning("output_manifest.json missing")
     # deliverables
     deliv = result.get("deliverables") or {}
     for k, v in deliv.items():
@@ -743,12 +897,14 @@ def verify_output(out_dir: str, case_path: str | None = None) -> dict:
           str((result.get("template_compliance") or {}).get("audit_counts")))
     rs = (result.get("render_check") or {}).get("status")
     if rs != "ok":
-        warnings.append(f"render status is {rs}")
+        warning(f"render status is {rs}")
+    if strict and not result.get("pdf"):
+        failures.append("(strict) no rendered PDF deliverable")
     previews = result.get("previews") or []
     if previews:
         check("preview pngs exist", all(os.path.exists(os.path.join(out_dir, x)) for x in previews), f"{len(previews)} png")
     else:
-        warnings.append("no preview PNGs listed in result.json")
+        warning("no preview PNGs listed in result.json")
     ok = not failures
     return {"ok": ok, "checks": checks, "failures": failures, "warnings": warnings, "status": result.get("status")}
 

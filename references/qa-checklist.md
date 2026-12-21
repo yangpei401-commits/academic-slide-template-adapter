@@ -82,3 +82,16 @@ If a check fails, fix the cause and re-run `finalize` / `verify-output`; do not 
 ## 5. Final message to the user
 
 State: output directory, status (`success/partial/failed`), slide count, which template layouts were used, audit result (fails/warns), render result (PDF pages, previews), evidence anchors verified, and every limitation/uncertainty (e.g. renderer unavailable, unverified numbers, OCR used, synthetic/partial data). Do not claim benchmark scores or comparisons that the platform has not produced.
+
+## 6. v1.2 checks to add
+
+- [ ] `template_lint.json` reviewed (error-level issues fixed; `layouts_without_title`/`content` understood).
+- [ ] Plan is not still `_draft`; no `draft_placeholder_left` / `notes_draft_placeholder`; audience-facing titles are claims.
+- [ ] Multi-figure slides: each figure has caption/source_ref/alt; grid does not overflow (audit + preview).
+- [ ] `chart_data_mismatch` absent, or derived values declared in `derived_numbers`.
+- [ ] Content-quality warnings reviewed: narrative cover/conclusion, bullet density/length, notes length, language, timing.
+- [ ] `render_report.json` shows `renderer.source` (CLI / resources.yaml / env) and any helper fallbacks; mock previews are labelled `mock_preview: true`.
+- [ ] `pdf_text_near_edge` absent (or reviewed in the preview); `edge_clip_checked` reflects whether `pdftotext -bbox` was available.
+- [ ] `result.json.contract_fill.unresolved` empty; nested/Chinese/absolute contract paths copied; `output_manifest.json` exists and passes `verify-output --strict` (or every non-strict warning is listed in limitations).
+- [ ] Starting-deck tasks: `route`/pipeline `mode` is recorded (`inplace` only when layouts+size match); inplace report shows changes/no unresolved failures.
+- [ ] If OCR/vector fallback was used, it is named in limitations/uncertainty; no fabricated text/figures.

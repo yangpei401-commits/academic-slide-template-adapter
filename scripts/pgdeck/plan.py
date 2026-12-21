@@ -142,7 +142,7 @@ def validate_plan(plan, template_report=None, plan_path=None) -> dict:
     if not isinstance(plan, dict):
         return {"ok": False, "errors": ["plan must be a JSON object"], "warnings": [], "stats": {}}
     if not str(plan.get("schema_version") or "").strip():
-        warnings.append("schema_version missing (expected '1.0')")
+        warnings.append("schema_version missing (expected '1.1')")
     meta = plan.get("meta")
     if meta is not None and not isinstance(meta, dict):
         errors.append("meta must be an object")
@@ -200,6 +200,20 @@ def validate_plan(plan, template_report=None, plan_path=None) -> dict:
                     _check_bullets(c.get("bullets"), f"{where}.columns[{ci}]", errors, warnings)
         if s.get("figure") is not None:
             _check_figure(s.get("figure"), where, base_dir, errors, warnings)
+        if s.get("figures") is not None:
+            figs = s.get("figures")
+            if not isinstance(figs, list) or not figs:
+                errors.append(f"{where}: figures must be a non-empty list of figure objects")
+            else:
+                if len(figs) > 6:
+                    warnings.append(f"{where}: figures has {len(figs)} items; only the first 6 are placed")
+                for fi, fg in enumerate(figs[:6]):
+                    _check_figure(fg, f"{where}.figures[{fi}]", base_dir, errors, warnings)
+                gl = s.get("figure_grid") or s.get("figures_layout")
+                if gl is not None:
+                    ok_gl = isinstance(gl, (str, int)) or (isinstance(gl, list) and len(gl) == 2 and all(isinstance(x, int) for x in gl))
+                    if not ok_gl:
+                        warnings.append(f"{where}: figure_grid should be 'row'/'grid'/cols x rows or [cols, rows]")
         if s.get("table") is not None:
             _check_table(s.get("table"), where, errors, warnings)
         if s.get("chart") is not None:

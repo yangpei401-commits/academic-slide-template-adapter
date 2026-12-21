@@ -1,0 +1,36 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/pgdeck/starting_deck.schema.json",
+  "title": "pgdeck extract-deck / starting_deck.json v1.2",
+  "type": "object",
+  "required": ["schema_version", "deck_path", "slide_count", "slides"],
+  "properties": {
+    "schema_version": {"type": "string"},
+    "deck_path": {"type": "string"},
+    "deck_sha256": {"type": "string"},
+    "slide_count": {"type": "integer", "minimum": 0},
+    "slide_size": {"type": "object"},
+    "layouts": {"type": "array", "items": {"type": "string"}},
+    "slides": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["slide"],
+        "properties": {
+          "slide": {"type": "integer", "minimum": 1},
+          "layout_name": {"type": ["string", "null"]},
+          "shapes": {"type": "array", "items": {"type": "object"}},
+          "text": {"type": "string"},
+          "notes": {"type": "string"},
+          "pictures": {"type": "array", "items": {"type": "object"}},
+          "tables": {"type": "array", "items": {"type": "object"}},
+          "charts": {"type": "array", "items": {"type": "object"}}
+        },
+        "additionalProperties": true
+      }
+    },
+    "assets": {"type": "array", "items": {"type": "object"}},
+    "warnings": {"type": "array", "items": {"type": "string"}}
+  },
+  "additionalProperties": true
+}

@@ -16,7 +16,8 @@ python3 -m venv .venv && . .venv/bin/activate
 python3 -m pip install -r requirements.txt
 python3 -m pip install matplotlib fonttools   # optional extras used by selftest / glyph checks
 python3 scripts/deckctl.py doctor --work /tmp/pgdeck_work
-python3 scripts/deckctl.py selftest --work /tmp/pgdeck_selftest
+python3 scripts/deckctl.py selftest --work /tmp/pgdeck_selftest --full
+python3 scripts/deckctl.py benchmark --work /tmp/pgdeck_bench
 python3 scripts/deckctl.py verify-skill .
 ```
 
@@ -34,17 +35,22 @@ On Windows use `py -3` or the runtime Python; the CLI is invoked as `python scri
 | `scripts/pgdeck/build.py` | template-faithful builder + `inplace` normalization |
 | `scripts/pgdeck/audit.py` | independent audit (re-opens PPTX; never trusts builder reports) |
 | `scripts/pgdeck/render.py` | renderer probing, PDF→PNG, PDF verification, fallbacks |
-| `scripts/pgdeck/finalize.py` | `finalize`, recursive `output_contract`, `verify-output`, `verify-skill` |
-| `scripts/pgdeck/selftest.py` | synthetic end-to-end self-test |
-| `references/`, `SKILL.md` | agent-facing playbook; keep commands, flags, codes and schema in sync with code |
+| `scripts/pgdeck/finalize.py` | `finalize`, recursive `output_contract` (aliases/typed/absolute paths), `output_manifest.json`, `verify-output`, `verify-skill` |
+| `scripts/pgdeck/draft.py` | `template-lint`, `draft-plan`, mechanical `plan-autofix` |
+| `scripts/pgdeck/bench.py` | synthetic baseline-vs-pgdeck benchmark (not a platform score) |
+| `scripts/pgdeck/selftest.py` | synthetic end-to-end self-test (`--full` extended checks) |
+| `scripts/pgdeck/util.py` | shared helpers, `ERROR_CODES`/`suggest_fix`, sandbox-safe `make_temp_dir` |
+| `references/`, `docs/`, `templates/`, `examples/`, `SKILL.md` | agent-facing playbook and schemas/examples; keep commands, flags, codes and schema in sync with code |
 
 ## What to run before a pull request
 
-1. `python3 scripts/deckctl.py selftest --work /tmp/pgdeck_selftest` (expect `ok: true`, all checks pass; mock render needs matplotlib).
-2. `python3 scripts/deckctl.py verify-skill .`
-3. If you changed audit codes or CLI flags: update `SKILL.md`, `references/cli-reference.md`, `references/qa-checklist.md`, `references/plan-schema.md` and `CHANGELOG.md` in the same change.
-4. If you changed `result.json` or contract handling: update `references/evidence-and-output.md` and add a nested-contract case to `selftest.py`.
-5. Keep `__pycache__`/`.pyc` out of the package (`PYTHONDONTWRITEBYTECODE=1`, `python -B`).
+1. `python3 scripts/deckctl.py selftest --work /tmp/pgdeck_selftest --full` (expect `ok: true`, all checks pass; mock render needs matplotlib).
+2. `python3 scripts/deckctl.py benchmark --work /tmp/pgdeck_bench` (synthetic comparison; expect pgdeck audit 0 fail; this is not a platform score).
+3. `python3 scripts/deckctl.py verify-skill .`
+4. If you changed audit codes or CLI flags: update `SKILL.md`, `references/cli-reference.md`, `references/qa-checklist.md`, `references/plan-schema.md`, `references/error-codes.md` and `CHANGELOG.md` in the same change.
+5. If you changed `result.json` or contract handling: update `references/evidence-and-output.md` and add a nested/Chinese/absolute contract case to `selftest.py`.
+6. If you changed template authoring/lint codes: update `docs/template-authoring.md`.
+7. Keep `__pycache__`/`.pyc` out of the package (`PYTHONDONTWRITEBYTECODE=1`, `python -B`); keep the package ≤ 50 files / ≤ 2 MB.
 
 ## Continuous integration
 
@@ -66,7 +72,8 @@ jobs:
       - run: python -m pip install -r requirements.txt matplotlib fonttools
       - run: python -B scripts/deckctl.py verify-skill .
       - run: python -B scripts/deckctl.py doctor --work /tmp/pgdeck_work
-      - run: python -B scripts/deckctl.py selftest --work /tmp/pgdeck_selftest
+      - run: python -B scripts/deckctl.py selftest --work /tmp/pgdeck_selftest --full
+      - run: python -B scripts/deckctl.py benchmark --work /tmp/pgdeck_bench
 ```
 
 ## Reporting issues

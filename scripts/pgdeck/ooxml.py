@@ -89,9 +89,9 @@ def is_potx(path: str) -> bool:
             names = z.namelist()
             pres = [n for n in names if n.startswith("ppt/presentation") and n.endswith(".xml")][0]
             ct = content_type_of(z, pres)
-            return "template" in ct or path.lower().endswith(".potx")
+            return "template" in ct or path.lower().endswith((".potx", ".potm"))
     except Exception:
-        return path.lower().endswith(".potx")
+        return path.lower().endswith((".potx", ".potm"))
 
 
 def parse_theme(theme_xml: bytes) -> dict[str, Any]:

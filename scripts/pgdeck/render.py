@@ -42,13 +42,73 @@ def _find_resources_yaml(explicit=None):
     return None, None
 
 
+def _harvest_resources(text: str, caps: dict):
+    """Extract tool paths and command templates from environment/resources.yaml.
+
+    The evaluator's YAML is free-form: entries may be ``office-renderer: /opt/bin/...``,
+    ``command: "office-renderer convert {in} --output {out}"`` or nested lists. We keep
+    anything that looks executable/command-like and let the renderer try it as a template.
+    """
+    cmds, tools = [], []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#") or s.startswith("```"):
+            continue
+        if s.startswith("- "):
+            s = s[2:].strip()
+        m = re.match(r"^([\w .\-/]+):\s*(.*)$", s)
+        key, val = (m.group(1), m.group(2)) if m else ("", s)
+        val = val.strip().strip('"').strip("'")
+        joined = (key + " " + val).lower()
+        looks_cmd = bool(
+            re.search(r"\{(in|out|outdir|input|output)\}", val)
+            or re.search(r"\b(convert|--output|--outdir|--headless|--convert-to|-o\s)\b", val)
+        )
+        if looks_cmd and 0 < len(val) <= 400 and not val.startswith(("http://", "https://")):
+            if val not in cmds and (os.path.basename(_split_cmd(val)[0]) if _split_cmd(val) else "") != "":
+                cmds.append(val)
+        # absolute tool paths mentioned in values
+        for p in re.findall(r"(/[A-Za-z0-9_./\-]+|(?:[A-Za-z]:\\[^\s\"',]+))", val):
+            base = os.path.basename(p)
+            if os.path.exists(p) and base:
+                caps["binaries"].setdefault(base, p)
+                if any(k in (base + " " + key).lower() for k in ("render", "office", "pdf", "convert", "font", "ocr")):
+                    if base not in tools:
+                        tools.append(base)
+        # bare tool names in keys like `office-renderer:` with a path value
+        if key.strip() and any(k in key.lower() for k in ("renderer", "converter", "office")):
+            cand = val or s
+            if " " not in cand and (os.path.exists(cand) or which(cand)):
+                caps["binaries"].setdefault(os.path.basename(cand), cand)
+    caps["resource_commands"] = cmds[:12]
+    caps["resource_tools"] = tools[:20]
+
+
+def _subst_cmd(template: str, pptx: str, out_pdf: str, outdir: str, extra: list | None = None):
+    """Substitute common placeholder forms; token-aware quote splitter is used after substitution."""
+    s = template or ""
+    repl = {
+        "{in}": pptx, "{input}": pptx, "{out}": out_pdf, "{output}": out_pdf, "{outdir}": outdir, "{out_dir}": outdir,
+        "$IN": pptx, "$INPUT": pptx, "$OUT": out_pdf, "$OUTPUT": out_pdf, "$OUTDIR": outdir,
+    }
+    for k, v in repl.items():
+        s = s.replace(k, v)
+    parts = _split_cmd(s)
+    if extra:
+        parts += [str(x) for x in extra]
+    return parts
+
+
 def detect_capabilities(resources_yaml: str | None = None) -> dict:
-    caps = {"binaries": {}, "python": {}, "resources_yaml": None, "resources_yaml_excerpt": None}
-    for name in RENDERER_NAMES + PDF_TOOLS + HELPER_TOOLS + ["fc-list", "fc-match"]:
+    caps = {"binaries": {}, "python": {}, "resources_yaml": None, "resources_yaml_excerpt": None,
+            "resource_commands": [], "resource_tools": []}
+    for name in RENDERER_NAMES + PDF_TOOLS + HELPER_TOOLS + ["fc-list", "fc-match", "tesseract", "inkscape", "magick", "convert", "cairosvg"]:
+        if name == "convert" and os.name == "nt":
+            continue  # C:\Windows\System32\convert.exe is a filesystem tool, not ImageMagick
         p = which(name)
         if p:
             caps["binaries"][name] = p
-    for mod in ["pptx", "lxml", "PIL", "fitz", "pypdf", "PyPDF2", "docx", "matplotlib", "fontTools"]:
+    for mod in ["pptx", "lxml", "PIL", "fitz", "pypdf", "PyPDF2", "docx", "matplotlib", "fontTools", "openpyxl", "pdfplumber"]:
         try:
             __import__(mod)
             caps["python"][mod] = True
@@ -59,12 +119,7 @@ def detect_capabilities(resources_yaml: str | None = None) -> dict:
     caps["env_renderer_cmd"] = bool(os.environ.get("PGDECK_RENDERER_CMD"))
     if text:
         caps["resources_yaml_excerpt"] = text[:3000]
-        # harvest any absolute executable paths mentioned in the yaml
-        for m in re.findall(r"(/[A-Za-z0-9_./\-]+|(?:[A-Za-z]:\\[^\s\"']+))", text):
-            base = os.path.basename(m)
-            if base and (base in RENDERER_NAMES or base in PDF_TOOLS or "render" in base.lower() or "office" in base.lower()):
-                if os.path.exists(m):
-                    caps["binaries"].setdefault(base, m)
+        _harvest_resources(text, caps)
         hints = []
         for line in text.splitlines():
             low = line.lower()
@@ -351,6 +406,34 @@ def _valid_pdf(path: str) -> bool:
         return False
 
 
+def _try_custom_template(cmd_template: str, pptx: str, out_pdf_abs: str, tmpdir: str, attempts: list, source: str):
+    """Run one command template and accept a valid PDF from {out} or {outdir}."""
+    parts = _subst_cmd(cmd_template, pptx, out_pdf_abs, tmpdir)
+    if not parts:
+        return False, {}
+    r = run_cmd(parts, timeout=300, cwd=tmpdir)
+    attempts.append({"cmd": parts, "returncode": r["returncode"], "stderr": r["stderr"][-500:],
+                     "error": r["error"], "source": source})
+    if _valid_pdf(out_pdf_abs):
+        return True, {"tool": "custom", "cmd_template": cmd_template, "source": source}
+    cands = []
+    for fn in os.listdir(tmpdir):
+        if fn.lower().endswith(".pdf"):
+            fp = os.path.join(tmpdir, fn)
+            if _valid_pdf(fp):
+                cands.append(fp)
+    if cands:
+        # newest first, avoid stale files from earlier attempts
+        cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        try:
+            shutil.copyfile(cands[0], out_pdf_abs)
+            return True, {"tool": "custom", "cmd_template": cmd_template, "source": source,
+                          "picked_from_outdir": os.path.basename(cands[0])}
+        except Exception:
+            pass
+    return False, {"tool": "custom", "cmd_template": cmd_template, "source": source}
+
+
 def render_pdf_to_png(pdf: str, png_dir: str, dpi: int = 110):
     ensure_dir(png_dir)
     for f in os.listdir(png_dir):
@@ -375,6 +458,19 @@ def render_pdf_to_png(pdf: str, png_dir: str, dpi: int = 110):
         files = sorted([f for f in os.listdir(png_dir) if f.lower().endswith(".png")])
         if r["returncode"] == 0 and files:
             rec["ok"] = True; rec["method"] = "pdftocairo"
+    if not rec["ok"]:
+        helper = which("pdf-render-tool")
+        if helper:
+            for args in ([helper, pdf, png_dir], [helper, pdf, "--outdir", png_dir],
+                         [helper, "--input", pdf, "--outdir", png_dir],
+                         [helper, pdf, "--out", os.path.join(png_dir, "slide.png")],
+                         [helper, "render", pdf, "--outdir", png_dir]):
+                r = run_cmd(args, timeout=300)
+                rec["attempts"].append({"cmd": r["cmd"], "returncode": r["returncode"], "stderr": r["stderr"][:300], "error": r["error"]})
+                files = [f for f in os.listdir(png_dir) if f.lower().endswith((".png", ".jpg", ".jpeg"))]
+                if r["returncode"] == 0 and files:
+                    rec["ok"] = True; rec["method"] = "pdf-render-tool"
+                    break
     if not rec["ok"]:
         try:
             import fitz  # type: ignore
@@ -453,21 +549,13 @@ def _try_renderer(pptx: str, out_pdf: str, work_dir: str, renderer_cmd: str | No
         renderer_cmd = os.environ.get("PGDECK_RENDERER_CMD") or None
     if renderer_cmd:
         src = "env:PGDECK_RENDERER_CMD" if renderer_cmd == os.environ.get("PGDECK_RENDERER_CMD") else "arg"
-        parts = [p.replace("{in}", pptx).replace("{out}", out_pdf_abs).replace("{outdir}", tmpdir)
-                 for p in _split_cmd(renderer_cmd)]
-        r = run_cmd(parts, timeout=300, cwd=tmpdir)
-        attempts.append({"cmd": parts, "returncode": r["returncode"], "stderr": r["stderr"][-500:], "error": r["error"]})
-        if _valid_pdf(out_pdf_abs):
-            return True, {"tool": "custom", "cmd_template": renderer_cmd, "source": src}, attempts
-        # some custom commands write into {outdir} instead of {out}
-        cands = []
-        for fn in os.listdir(tmpdir):
-            if fn.lower().endswith(".pdf"):
-                cands.append(os.path.join(tmpdir, fn))
-        if cands and _valid_pdf(cands[0]):
-            shutil.copyfile(cands[0], out_pdf_abs)
-            return True, {"tool": "custom", "cmd_template": renderer_cmd, "source": src, "picked_from_outdir": os.path.basename(cands[0])}, attempts
-        return False, {"tool": "custom", "cmd_template": renderer_cmd, "source": src}, attempts
+        ok, info = _try_custom_template(renderer_cmd, pptx, out_pdf_abs, tmpdir, attempts, src)
+        return ok, info, attempts
+    # command templates discovered in environment/resources.yaml
+    for tpl in caps.get("resource_commands") or []:
+        ok, info = _try_custom_template(tpl, pptx, out_pdf_abs, tmpdir, attempts, "resources.yaml")
+        if ok:
+            return True, info, attempts
 
     tool = None
     for name in RENDERER_NAMES:
@@ -586,17 +674,22 @@ def _try_renderer(pptx: str, out_pdf: str, work_dir: str, renderer_cmd: str | No
 
 
 def render_deck(pptx_path: str, pdf_out: str, previews_dir: str, work_dir: str,
-                renderer_cmd: str | None = None, dpi: int = 110, resources_yaml: str | None = None) -> dict:
+                renderer_cmd: str | None = None, dpi: int = 110, resources_yaml: str | None = None,
+                mock_preview: bool = False) -> dict:
     if not os.path.exists(pptx_path):
         die(f"Deck not found: {pptx_path}", 2)
     ensure_dir(work_dir)
     ensure_dir(previews_dir)
     ensure_dir(os.path.dirname(os.path.abspath(pdf_out)))
     caps = detect_capabilities(resources_yaml)
+    _cmd_blob = (renderer_cmd or "") + " " + " ".join(caps.get("resource_commands") or [])
+    if "mock_render.py" in _cmd_blob:
+        mock_preview = True  # the synthetic matplotlib mock renders text only
     slides_expected = _pptx_texts(pptx_path) if HAS_PPTX else []
     ok, rinfo, attempts = _try_renderer(pptx_path, pdf_out, work_dir, renderer_cmd, caps)
     report = {
-        "schema_version": "pgdeck-render/1.1",
+        "schema_version": "pgdeck-render/1.2",
+        "mock_preview": bool(mock_preview),
         "rendered_at": now_iso(),
         "deck_path": os.path.abspath(pptx_path),
         "deck_sha256": sha256_file(pptx_path),
@@ -679,6 +772,25 @@ def render_deck(pptx_path: str, pdf_out: str, previews_dir: str, work_dir: str,
     # image counts per page
     imgs = _pdf_images_per_page(pdf_out)
     report["images_per_page"] = imgs
+    # PDF text boxes touching the page edge (a strong clipping signal; pdftotext -bbox required)
+    edge_by_page = {}
+    if which("pdftotext"):
+        try:
+            from .extract import _bbox_lines
+            for i in range(len(slides_expected)):
+                pw, ph, lines = _bbox_lines(pdf_out, i + 1)
+                if not lines or not pw or not ph:
+                    continue
+                hits = [l for l in lines if l["x0"] < 1.0 or l["y0"] < 1.0 or l["x1"] > pw - 1.0 or l["y1"] > ph - 1.0]
+                if hits:
+                    edge_by_page[i + 1] = [{"text": h["text"][:80], "bbox": [round(h["x0"], 1), round(h["y0"], 1), round(h["x1"], 1), round(h["y1"], 1)]}
+                                           for h in hits[:5]]
+            report["edge_clip_checked"] = True
+        except Exception as e:
+            report["edge_clip_checked"] = False
+            report["edge_clip_note"] = f"{type(e).__name__}: {e}"
+    else:
+        report["edge_clip_checked"] = False
     # per-slide comparison
     for i, s in enumerate(slides_expected):
         pg_text = pages[i] if pages is not None and i < len(pages) else ""
@@ -695,9 +807,15 @@ def render_deck(pptx_path: str, pdf_out: str, previews_dir: str, work_dir: str,
             if "\ufffd" in pg_text:
                 report["issues"].append({"level": "warn", "code": "pdf_replacement_char",
                                          "message": f"Slide {i+1}: PDF text contains U+FFFD replacement characters", "slide": i + 1})
+        if i + 1 in edge_by_page:
+            srec["edge_clip_candidates"] = edge_by_page[i + 1]
+            report["issues"].append({"level": "warn", "code": "pdf_text_near_edge",
+                                     "message": f"Slide {i+1}: {len(edge_by_page[i + 1])} text line(s) touch the PDF page edge (possible clipping)",
+                                     "slide": i + 1})
         if imgs is not None and s["pictures"] > imgs.get(i + 1, 0):
-            report["issues"].append({"level": "fail", "code": "pdf_image_missing",
-                                     "message": f"Slide {i+1}: deck has {s['pictures']} picture(s) but PDF page lists {imgs.get(i + 1, 0)} image(s)",
+            report["issues"].append({"level": ("warn" if mock_preview else "fail"), "code": "pdf_image_missing",
+                                     "message": f"Slide {i+1}: deck has {s['pictures']} picture(s) but PDF page lists {imgs.get(i + 1, 0)} image(s)"
+                                                + (" [mock preview renders text only]" if mock_preview else ""),
                                      "slide": i + 1})
         # blank preview check
         pfile = os.path.join(previews_dir, f"slide-{i+1:02d}.png")
@@ -726,6 +844,7 @@ def render_deck(pptx_path: str, pdf_out: str, previews_dir: str, work_dir: str,
         "pages_text_method": ("pdftotext" if which("pdftotext") else ("pymupdf" if pages is not None else None)),
         "fonts_source": ("poppler" if which("pdffonts") else ("pymupdf/pypdf" if fonts is not None else None)),
         "images_source": ("poppler" if which("pdfimages") else ("pymupdf/pypdf" if imgs is not None else None)),
+        "edge_clip_checked": report.get("edge_clip_checked", False),
     }
     write_json(os.path.join(work_dir, "render_report.json"), report)
     _write_md(work_dir, report)

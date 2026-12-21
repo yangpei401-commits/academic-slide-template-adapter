@@ -74,3 +74,16 @@
 - Avoid re-reading the full PDF: rely on `source_text.md` page slices and `source_manifest.json`.
 - Use `pipeline` after editing the plan to re-run build→audit→render→finalize in one command (typically a few seconds).
 - Cap the fix loop at 1–2 iterations; prioritize audit FAILs and render failures, accept documented WARNs, finalize early with an honest `partial` status if time runs short.
+
+## v1.2 failure modes
+
+- **`E_PLAN_INVALID` / plan not found**: `init` or `draft-plan` creates a draft; `plan-autofix` fills mechanical omissions; `validate-plan` prints exact JSON paths. `pipeline --draft-plan` creates a plan automatically if missing (review `_draft`).
+- **`renderer_unavailable` despite a renderer in `resources.yaml`**: check the YAML command template uses `{in}/{out}` (or `$IN/$OUT`); `doctor` lists `resource_commands`; `render_report.json.attempts` records each attempt and command source. On Windows, `convert.exe` is never treated as ImageMagick.
+- **`pdf_image_missing` on a synthetic mock preview**: `mock_preview: true` downgrades this to a warning; do not use the mock to judge image fidelity.
+- **`verify-output --strict` fails on render status**: `--strict` intentionally treats `warn` as non-ok; fix render warnings or run non-strict and list them in limitations.
+- **Chinese/nested contract fields unresolved**: check `contract_fill.unresolved`; aliases cover common Chinese labels, but a truly novel key can be added as a literal or mapped by passing a standard key in the contract. Typed placeholders `<int>`/`<list>` are coerced only when the mapped value fits.
+- **Vector figure skipped**: install cairosvg/inkscape/LibreOffice/ImageMagick, or pre-export the vector figure to PNG/PDF; the build logs `figure_skipped` and continues, so the deck is still usable.
+- **Chart fallback used**: `chart_fallback` (matplotlib PNG or native table) means native chart XML failed; review the slide preview and note editability is reduced for that exhibit.
+- **Scanned PDF OCR used**: `ocr_pages` and a warning are recorded; tesseract uses `eng` when `chi_sim` is unavailable. Verify OCR text before citing; otherwise record unreadable pages as uncertainty.
+- **Unexpected error**: read `work/error_report.json` (`error_code: E_INTERNAL`, hint); partial `work` reports/decks are preserved; rerun the failing command after fixing the cause.
+- **`make_temp_dir` / Windows permissions**: the toolkit avoids `tempfile.mkdtemp` restrictive ACLs; if a custom environment blocks scratch writes, pass `--work` under a writable directory.

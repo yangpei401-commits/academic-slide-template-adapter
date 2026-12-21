@@ -1,0 +1,52 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/pgdeck/result.schema.json",
+  "title": "pgdeck result.json v1.2",
+  "type": "object",
+  "required": ["schema_version", "case_id", "status", "summary", "deliverables", "template_compliance", "evidence_verification", "render_check", "sources", "limitations"],
+  "properties": {
+    "schema_version": {"type": "string", "pattern": "^pgdeck-result/1\\.[0-9]+$"},
+    "case_id": {"type": "string", "minLength": 1},
+    "status": {"type": "string", "enum": ["success", "partial", "failed"]},
+    "summary": {"type": "string"},
+    "slide_count": {"type": ["integer", "null"], "minimum": 1},
+    "slide_count_target": {"type": ["integer", "null"]},
+    "pptx": {"type": ["string", "null"]},
+    "pdf": {"type": ["string", "null"]},
+    "previews": {"type": "array", "items": {"type": "string"}},
+    "page_evidence_map": {"type": ["string", "null"]},
+    "speaker_notes": {"type": ["string", "null"]},
+    "deliverables": {"type": "object"},
+    "template_compliance": {"type": "object"},
+    "evidence_verification": {"type": ["object", "null"]},
+    "render_check": {"type": "object"},
+    "sources": {"type": "array", "items": {"type": "object"}},
+    "uncertainty": {"type": "array"},
+    "limitations": {"type": "array", "items": {"type": "string"}},
+    "change_log": {"type": ["string", "null"]},
+    "run_log": {"type": ["string", "null"]},
+    "output_contract_preserved": {"type": "boolean"},
+    "contract_fill": {"$ref": "#/definitions/contract_fill"},
+    "contract_file_mapping": {"type": "array"},
+    "main_result": {"type": "object"},
+    "evidence": {"type": "object"},
+    "rendering": {"type": "object"},
+    "files": {"type": "object"},
+    "template": {"type": "object"},
+    "audit": {"type": "object"}
+  },
+  "additionalProperties": true,
+  "definitions": {
+    "contract_fill": {
+      "type": "object",
+      "properties": {
+        "contract_present": {"type": "boolean"},
+        "contract_type": {"type": ["string", "null"]},
+        "fields_filled": {"type": "integer", "minimum": 0},
+        "filled_paths": {"type": "array", "items": {"type": "string"}},
+        "unresolved": {"type": "array", "items": {"type": "string"}}
+      },
+      "additionalProperties": true
+    }
+  }
+}

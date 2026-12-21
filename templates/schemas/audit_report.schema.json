@@ -1,0 +1,42 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/pgdeck/audit_report.schema.json",
+  "title": "pgdeck audit_report.json v1.2",
+  "type": "object",
+  "required": ["schema_version", "deck_path", "overall", "counts", "template_compliance", "evidence", "issues", "slides"],
+  "properties": {
+    "schema_version": {"type": "string", "pattern": "^pgdeck-audit/1\\.[0-9]+$"},
+    "deck_path": {"type": "string"},
+    "overall": {"type": "string", "enum": ["pass", "warn", "fail"]},
+    "counts": {
+      "type": "object",
+      "required": ["fail", "warn", "issues", "by_code"],
+      "properties": {
+        "fail": {"type": "integer", "minimum": 0},
+        "warn": {"type": "integer", "minimum": 0},
+        "issues": {"type": "integer", "minimum": 0},
+        "by_code": {"type": "object", "additionalProperties": {"type": "integer"}}
+      }
+    },
+    "template_compliance": {"type": "object"},
+    "evidence": {"type": "object"},
+    "content_quality": {"type": "object"},
+    "findings": {"type": "array"},
+    "issues": {"type": "array", "items": {"$ref": "#/definitions/issue"}},
+    "slides": {"type": "array", "items": {"type": "object"}}
+  },
+  "additionalProperties": true,
+  "definitions": {
+    "issue": {
+      "type": "object",
+      "required": ["level", "code", "message"],
+      "properties": {
+        "level": {"type": "string", "enum": ["fail", "warn", "info"]},
+        "code": {"type": "string"},
+        "message": {"type": "string"},
+        "slide": {"type": ["integer", "null"]}
+      },
+      "additionalProperties": true
+    }
+  }
+}

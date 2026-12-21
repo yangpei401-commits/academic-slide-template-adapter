@@ -1,0 +1,27 @@
+{
+  "case_id": "example-contract-001",
+  "output_contract": {
+    "案例编号": "<case_id>",
+    "状态": "<status>",
+    "摘要": "<summary>",
+    "幻灯片数量": "<int>",
+    "演示文稿路径": "<path to deck.pptx>",
+    "主结果": {
+      "演示": "<path to deck.pptx>",
+      "PDF": "<path to render pdf>",
+      "页数": "<slide_count_target>"
+    },
+    "文件清单": [
+      {"名称": "演示文件", "路径": "output/deck.pptx"},
+      {"名称": "证据映射", "路径": "/app/output/page_evidence_map.json"},
+      {"名称": "审计报告", "路径": "output/audit_report.json"}
+    ],
+    "检查": {
+      "渲染状态": "<render status>",
+      "保留字面量": "kept-as-is"
+    },
+    "限制": "<list>",
+    "不确定性": "<list>",
+    "自定义输出": "outputs/custom/notes_copy.md"
+  }
+}

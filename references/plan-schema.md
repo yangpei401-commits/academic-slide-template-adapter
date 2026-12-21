@@ -151,3 +151,12 @@ Exit code 1 on errors. `--out DIR` writes `plan_validation.json`; `--json` print
   ]
 }
 ```
+
+## v1.2 additions
+
+- **Multi-figure slide**: a slide may define `figures: [{path, caption, source_ref, alt, mode, focal, crop}, ...]` (1–6 items; build places 2–6). `figure` is ignored when `figures` is present. `figure_grid` / `figures_layout` accepts `[cols, rows]`, `"2x1"`, or an integer column count; omitted → automatic grid. In `validate-plan`, non-empty `figures` must have valid paths and ≤ 6 placed figures. Each figure gets its own caption band + alt text; `figure` and `figures` are both reflected in `page_evidence_map.json`.
+- **Asset formats**: `path` may point to PNG/JPG/WebP/TIFF/BMP/SVG/EMF/WMF/PDF. Raster modes/sizes are normalised to RGB PNG; vector files require a converter (cairosvg/inkscape/LibreOffice/ImageMagick) or the figure is skipped with `figure_skipped` warning. Plan validation checks existence of the path (relative to the plan file).
+- **Draft plans**: `draft-plan` emits all standard fields plus `_draft: true`, derived `meta` fields and `evidence` anchors from captions/pages. Remove `_draft` after reviewing; the audit warns `plan_is_draft` until then.
+- **Content quality**: the audit also warns on missing cover/conclusion, long titles, >6 bullet points, >220-char bullets, short/draft notes, language mismatch and dense/sparse timing. These are quality hints, not source-verification failures.
+- **Schema**: `templates/deck_plan.schema.json` now documents `figures`, `figure_grid`, `figures_layout`; `schema_version` remains `"1.0"` for backward compatibility.
+- **Draft/autofix**: `plan-autofix` never invents claims/numbers; it fills mechanical fields, optionally adjusts `slide_count_target`, and writes `fixes` in its output. `--write` overwrites the input plan only when `--out` is absent.

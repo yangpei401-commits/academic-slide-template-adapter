@@ -1,6 +1,6 @@
 # SUBMISSION — 学术 PPT 模板与格式适配（Skill 作品）
 
-作品名称：`academic-slide-template-adapter`（工具包 `pgdeck` v1.1.0）
+作品名称：`academic-slide-template-adapter`（工具包 `pgdeck` v1.2.0）
 作品入口：`SKILL.md`（安装到 `/skills/weekly-skill` 后由 Agent 加载）
 
 ## 好任务
@@ -19,11 +19,12 @@
 4. **独立审计**（`audit`，重新打开 pptx，不信任生成器）：模板尺寸/主题/版式来源、占位符链接与几何偏移（覆盖 `p:sp`/`p:pic`/`p:graphicFrame`）、文本溢出、字号下限、图片变形/PPI/裁剪、越界、表格溢出、空占位符提示、讲稿缺失、页数是否符合固定目标、页脚与页码、标题字号一致性、证据与数字核验；v1.1 新增**形状部分重叠检测**（`shape_overlap`，允许文字位于色块内的包含关系）、**标题换行提示**（`title_wraps`）、**图注错位/脱节检测**（`caption_detached`）以及基于 fontTools 的**主题字体字形覆盖检查**（`glyph_missing`，同时支持 Windows 字体族名解析与 `fc-list`/`fc-match`）。
 5. **导出渲染校验**（`render`）：自动探测运行时的 `office-renderer`/LibreOffice 等，解析 `--help` 中的子命令与参数（`convert`、`--output/--out/-o`、`--input/-i`、`--format/-f`、`{in}/{out}/{outdir}` 模板），也接受 `--renderer-cmd` 或环境变量 `PGDECK_RENDERER_CMD`；导出 PDF 必须通过 `%PDF` 校验；核对页数、逐页文本覆盖率、每页图片数、PDF 字体是否嵌入/是否疑似替换/是否支持中文、预览是否空白；Poppler 缺工具时自动回退到 PyMuPDF/pypdf 读取页数、字体与图片，不因缺工具崩溃。
 6. **起始稿适配**：已使用目标模板的起始稿走 `inplace`（恢复占位符几何、修复过小/溢出文字、越界形状、拉伸图片、缺失字体回退、补讲稿/页码，并新增**跨页同版式标题字号归一**与**原生表格行高/字号压缩**，字脚下限 10pt，全部记录）；旧模板起始稿走 `extract-deck` 抽取为计划骨架后在目标模板上重建；`extract-deck` 检测分组/SmartArt/OLE/自定义几何/连接线等复杂对象，`--render` 可把起始稿渲染为逐页 PNG 作为有记录的受控回退。
-7. **交付与自检**（`finalize` + `verify-output`）：输出到 `/app/output`：`deck.pptx`、`deck.pdf`、`previews/`、`result.json`（**递归保留并填充嵌套 `output_contract` 字段**，含 `case_id`、状态、来源哈希、不确定性、限制、变更记录、`contract_fill` 未解析字段清单）、`page_evidence_map.json/.md`、`speaker_notes.md` 及模板/审计/渲染/构建/变更/运行日志。状态按审计与渲染结果自动计算（`success/partial/failed`），渲染器不可用等情况如实标为 `partial` 并写明限制。`verify-output` 递归检查嵌套契约键与文件路径。内置 `selftest` 可在离线环境生成合成模板/源文/图/计划/契约并端到端验证全部环节。
+7. **交付与自检**（`finalize` + `verify-output`）：输出到 `/app/output`：`deck.pptx`、`deck.pdf`、`previews/`、`result.json`（**递归保留并填充嵌套 `output_contract` 字段**，含 `case_id`、状态、来源哈希、不确定性、限制、变更记录、`contract_fill` 未解析字段清单）、`page_evidence_map.json/.md`、`speaker_notes.md`、`output_manifest.json`（全部交付文件的 sha256）及模板/审计/渲染/构建/变更/运行日志。状态按审计与渲染结果自动计算（`success/partial/failed`），渲染器不可用等情况如实标为 `partial` 并写明限制。`verify-output` 递归检查嵌套契约键与文件路径，`--strict` 额外把未解析占位符、非 ok 渲染状态、缺 PDF/预览、manifest 不一致判为失败。内置 `selftest` 可在离线环境生成合成模板/源文/图/计划/契约并端到端验证全部环节。
+8. **v1.2 增强**：新增 `init`（一次完成 doctor + 抽取 + 模板检查 + `template-lint` + 生成带 `_draft` 标记的草稿计划，并解析 `case.json`/`task.md` 中的页数/时长/受众/语言/模板约束）、`draft-plan`、`plan-autofix`（只补机械字段，不编造内容）、`template-lint`（缺少标题/内容/图片占位符、重复 idx、主题字体/颜色、比例与潜伏页脚几何）与 `route`/`pipeline --mode auto`（若起始稿已全部使用目标模板版式且尺寸一致则走 `inplace`，否则重建）。`build` 支持 `figures` 多图网格（2–6 图、逐图图注/alt）、SVG/EMF/WMF/PDF 转换或优雅跳过、CMYK/超大/TIFF/BMP 归一化；原生图表失败时回退 matplotlib PNG 或原生表格。`extract` 支持 CSV/TSV/XLSX 表格（openpyxl 或原始 XML）、`.potm` 模板、无 PyMuPDF 时用 `pdftotext -bbox-layout` + `pdftoppm` + Pillow 生成图注引导裁剪、扫描 PDF 用 tesseract OCR（按已安装语言自适应，记录 `ocr_pages` 与告警）。`audit` 新增 `chart_data_mismatch` 与内容质量告警（草稿计划/占位文字、缺少封面/结论、标题过长、要点过多/过长、讲稿过短、语言不匹配、节奏过密/过疏）；`render` 自动读取 `environment/resources.yaml` 中的命令模板与工具路径并在报告中记录来源/命令/辅助工具；错误统一输出 `error_code` + `hint`，意外异常写 `work/error_report.json`；`selftest --full` 28 项、`benchmark` 合成基线对比（明确非平台分数）、5 个 JSON Schema、中英/嵌套/绝对路径/类型化占位符契约示例与设计/相关工作/模板制作文档。
 
-**输入输出与适用条件**：输入为 `/input/case.json`、`task.md`、论文/材料（PDF/MD/DOCX/图片）与 `.pptx/.potx` 模板（可选起始稿）；输出为上述目录。适用于中英文单篇论文/研究材料的学术汇报（组会、会议、答辩稿等），要求模板为母版/版式驱动的 OOXML 演示文稿。脚本为纯文本 Python（`python-pptx`、`lxml`、`Pillow`；图表需 `XlsxWriter`；PDF 回退与图注裁剪可选 `PyMuPDF`/`pypdf`/`fontTools`），不依赖作者私有文件；Markdown 参考文档覆盖命令行、计划 schema、排版规则、证据与输出契约、QA 清单、故障恢复与最小示例。
+**输入输出与适用条件**：输入为 `/input/case.json`、`task.md`、论文/材料（PDF/MD/DOCX/CSV/TSV/XLSX/图片）与 `.pptx/.potx/.potm` 模板（可选起始稿）；输出为上述目录。适用于中英文单篇论文/研究材料的学术汇报（组会、会议、答辩稿等），要求模板为母版/版式驱动的 OOXML 演示文稿。脚本为纯文本 Python（`python-pptx`、`lxml`、`Pillow`；图表需 `XlsxWriter`；PDF 回退与图注裁剪可选 `PyMuPDF`/`pypdf`/`fontTools`；OCR 可选 `tesseract`；矢量图转换可选 `cairosvg`/Inkscape/LibreOffice/ImageMagick），不依赖作者私有文件；Markdown 参考文档覆盖命令行、计划 schema、排版规则、证据与输出契约、QA 清单、故障恢复、错误码与最小示例。
 
-**资源与限制**：作品不含任何预制答案、真实论文数据或模板文件，不含凭据；复杂矢量图示在重建模式下不原生复刻（保留文字/图片/表格/图表，必要时用 `extract-deck --render` 的页面图作有记录回退）；图注引导裁剪与内嵌图回退依赖 PyMuPDF（`fitz`），缺失时退化为 Poppler 页面渲染/文本裁剪；文本适配估计采用字体度量/启发式，最终以渲染件与人工查看 2–4 张预览为准。
+**资源与限制**：作品不含任何预制答案、真实论文数据或模板文件，不含凭据；复杂矢量图示在重建模式下不原生复刻（保留文字/图片/表格/图表，必要时用 `extract-deck --render` 的页面图作有记录回退）；SVG/EMF/WMF 需要外部转换器，缺失时跳过该图并告警；图注引导裁剪可用 PyMuPDF 或 Poppler `pdftotext -bbox-layout` + `pdftoppm` + Pillow，二者都缺失时退化为文本抽取；文本适配估计采用字体度量/启发式，最终以渲染件与人工查看 2–4 张预览为准。
 
 ## 好效果
 
@@ -33,8 +34,9 @@
 - 交付物满足可复核要求：`result.json`（含嵌套契约填充记录）+ 页级证据映射 + 讲稿 + 审计/渲染/变更/运行日志，全部有哈希与时间记录；离线 `selftest` 可复现工具链本身的健康状态。
 
 **本地合成自测（非正式案例、非平台分数；合成数据仅用于验证流程）**：
-- 内置 `selftest`：在约 3 秒内生成合成 16:9 模板、2 页带页码标记的源文、图/图表素材、6 页计划（封面/要点/图/表/图/双栏）与嵌套 dict/list 两种 `output_contract`，**20/20 项断言通过**：计划校验接受与拒绝、建页 6 页、2 处占位符链接的表格/图表（含 `p:graphicFrame` 中 `p:ph` 校验）、审计 0 fail / 0 warn、6/6 证据锚点、页级数字核验启用（2 页）、模拟渲染 6 页 PDF/PNG、嵌套契约 7 个占位符填充且 0 未解析、`verify-output` 通过、列表契约通过、故障注入检出、`inplace` 15 项修改（含标题字号归一 1 项、表格行高修复 1 项、字体回退、字号增减、图片比例）后审计 0 fail、重叠检测告警。
-- 另一组 8 页合成演示（16:9 模板 11 版式、12 色主题、中英文混排、指标卡/表格/图/双栏，无页码标记的全文来源）在 v1.1 下：16 处占位符链接填充 + 1 处表格/图表占位符链接、1 处有理由记录的版式回退、0 溢出；审计 `pass`（0 fail / 0 warn）；8/8 证据锚点、20/20 数字与原文匹配（全文范围）；`result.json` 状态 `success`，`verify-output` 通过，契约 11 个字段 0 未解析；全链路 `pipeline` 约 2.9 秒（内部 2.0 秒）。
+- 内置 `selftest`：在约 3 秒内生成合成 16:9 模板、2 页带页码标记的源文、图/图表素材、6 页计划（封面/要点/图/表/图/双栏）与嵌套 dict/list 两种 `output_contract`，**20/20 项断言通过**：计划校验接受与拒绝、建页 6 页、2 处占位符链接的表格/图表（含 `p:graphicFrame` 中 `p:ph` 校验）、审计 0 fail / 0 warn、6/6 证据锚点、页级数字核验启用（2 页）、模拟渲染 6 页 PDF/PNG、嵌套契约 7 个占位符填充且 0 未解析、`verify-output` 通过、列表契约通过、故障注入检出、`inplace` 15 项修改（含标题字号归一 1 项、表格行高修复 1 项、字体回退、字号增减、图片比例）后审计 0 fail、重叠检测告警。`selftest --full` 在上述基础上另加 8 项（模板 lint、草稿计划、多图网格、矢量图优雅跳过、图表数据不匹配、中文/嵌套/绝对路径契约、非 ASCII 输出路径、Python 3.9 语法），**28/28 通过，约 3.8 秒**。
+- 另一组 8 页合成演示（16:9 模板 11 版式、12 色主题、中英文混排、指标卡/表格/图/双栏，无页码标记的全文来源）在 v1.2 下：16 处占位符链接填充 + 1 处表格/图表占位符链接、1 处有理由记录的版式回退、0 溢出；审计 `pass`（0 fail / 0 warn）；8/8 证据锚点、20/20 数字与原文匹配（全文范围）；`result.json` 状态 `success`，`verify-output` 通过，契约 11 个字段 0 未解析；全链路 `pipeline` 约 2.5 秒。
+- v1.2 额外本地验证：资源 YAML 自定义渲染命令成功导出 8 页 PDF/8 张预览（报告记录命令来源，合成 mock 渲染因不绘制图片标为 `warn`）；OCR 从扫描 PDF 抽取文本并记录 `ocr_pages`；CSV/XLSX 表格抽取；Poppler-only 图注裁剪生成 `crop_p02_figure1.png`/`crop_p02_table1.png`；`benchmark` 合成对比中 pgdeck 审计 0 fail、朴素 python-pptx 基线 9 fail（占位符继承 0%→100%，图片宽高比误差 50%→0%，返工页 6→4；合成对比不是平台分数）。
 - 故障注入（拉伸图片、过小正文、越界文本框、删讲稿、伪造锚点 `p.9 Fig. 7`、原文不存在的数字）被独立审计全部检出；`inplace` 修复后审计 0 fail（仅余人为保留的未溯源数字告警）。
 - `extract-deck --render` 对起始稿抽取 8 页结构并生成 8 张页面渲染；`extract-source` 对 2 页 PDF 抽取文本、1 个图注、1 个表注与页面渲染；`.potx` 模板、原生图表、双栏版式、图文并排均在合成环境中测试。
 - 本地 Windows 测试环境没有 PPTX→PDF 渲染器，采用合成 PDF/PNG 替身验证渲染校验链路（页数 6/8、逐页文本覆盖 100%、6/8 张预览、`%PDF` 校验、字体/图片回退字段）；评测运行时将自动探测 `office-renderer`、解析其 `--help` 或通过 `--renderer-cmd`/`PGDECK_RENDERER_CMD` 指定。
@@ -43,6 +45,6 @@
 
 ## 提交包文件
 
-根目录 `SKILL.md`（YAML frontmatter：`name`、`description`）、`SUBMISSION.md`、`README.md`、`CHANGELOG.md`、`CONTRIBUTING.md`、`LICENSE.txt`、`requirements.txt`、`GITHUB_URL.txt`、`references/`（7 篇）、`templates/`（计划 schema 与示例骨架）、`scripts/`（`deckctl.py` 与 `pgdeck/` 模块，含 `plan.py` 与 `selftest.py`）、`.github/`（issue 与 PR 模板），共 32 个 UTF-8 文本文件，无二进制文档，无账号凭据或 API Key。GitHub Actions 工作流定义放在 `CONTRIBUTING.md`，复制到 `.github/workflows/` 即可启用。
+根目录 `SKILL.md`（YAML frontmatter：`name`、`description`）、`SUBMISSION.md`、`README.md`、`CHANGELOG.md`、`CONTRIBUTING.md`、`LICENSE.txt`、`requirements.txt`、`GITHUB_URL.txt`、`references/`（8 篇，含 `error-codes.md`）、`docs/`（`design.md`、`related-work.md`、`template-authoring.md`）、`templates/`（计划 schema 与示例骨架、`contracts/` 与 5 个 `schemas/` JSON Schema）、`examples/`（合成源文与 case 示例）、`scripts/`（`deckctl.py` 与 `pgdeck/` 模块，含 `plan.py`、`draft.py`、`bench.py`、`selftest.py`）、`.github/`（issue 与 PR 模板），共 46 个 UTF-8 文本文件，无二进制文档，无账号凭据或 API Key。GitHub Actions 工作流定义放在 `CONTRIBUTING.md`，复制到 `.github/workflows/` 即可启用。
 
 GitHub 公开仓库（评审无需登录即可访问）：<https://github.com/yangpei401-commits/academic-slide-template-adapter>；作品入口为根目录 `SKILL.md`，`GITHUB_URL.txt` 第一行为仓库链接、第二行为 `SKILL.md`。

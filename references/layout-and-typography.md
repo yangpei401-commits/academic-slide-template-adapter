@@ -78,3 +78,12 @@ Conservative, logged fixes on a deck that already uses the target template:
 7. Attach notes from the plan (if given) and add missing slide numbers/footer on non-cover slides.
 
 In-place mode never re-lays-out content or deletes user content; unverifiable numbers added to the deck remain reported as warnings.
+
+## v1.2 layout/typography additions
+
+- **Multi-figure grid**: `figures: [...]` (2–6) uses the slide's content rectangle (or body placeholder geometry) and a grid computed from `figure_grid`/`figures_layout` (`[cols, rows]`, `"2x1"`, or column count); default auto picks 2 columns for 2–4 figures, 3 for 5–6. Each cell reserves a caption band, keeps aspect ratio (`contain`/`cover` with optional focal/crop), sets alt text, and records `fills.figures.grid` + `placements`; a slide-level `caption` is optional. The figure branch logs `multi_figure_grid` + `placeholder_fallback` because the grid uses the content rectangle.
+- **Asset normalisation**: `_prepare_image` converts SVG via cairosvg/inkscape/LibreOffice/ImageMagick/rsvg-convert, EMF/WMF via inkscape/LibreOffice/ImageMagick, PDF via pdftoppm; CMYK/YCbCr/LAB/I;16/F/1 and huge (>4500 px or >12 MP) or TIFF/BMP images become RGB PNG (resized to ≤4000 px). Conversion is cached and logged as `asset_converted`. Unconvertible SVG/EMF/WMF is skipped with `figure_skipped` + warning instead of failing the build.
+- **Chart fallback**: if native chart creation raises, build tries a matplotlib PNG (`chart_fallback`, `matplotlib_png`) in the chart rectangle with caption, then a native table (`native_table`), and logs/report warnings. The audit checks native chart series values against source text (`chart_data_mismatch`).
+- **Language attributes**: `build`/`inplace` set `a:rPr@lang` and `altLang` (`zh-CN`/`en-US`) on runs lacking them (slides and notes), so Office picks the right CJK/Latin font.
+- **Theme font consistency in audit**: audit resolves the same theme font files as build when available; otherwise it uses the same heuristic metrics (with a small tolerance). This avoids false `text_overflow`/`title_wraps` when a template's master title style is 44 pt (the earlier JSON key-type bug is fixed).
+- **Table/chart styling**: native chart fonts follow the theme minor Latin font where python-pptx supports it; table cell text sizes are fitted down to a 10 pt floor and rows measured with wrapped cell heights.

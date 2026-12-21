@@ -19,13 +19,70 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def die(msg: str, code: int = 2) -> "None":
-    print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False), file=sys.stderr)
+ERROR_CODES = {
+    "E_USAGE": "invalid arguments or missing required input",
+    "E_NOT_FOUND": "required file/directory/template not found",
+    "E_MISSING_DEP": "required Python package or external tool is unavailable",
+    "E_PLAN_INVALID": "deck_plan.json failed validation",
+    "E_BUILD_FAILED": "deck build failed",
+    "E_AUDIT_FAILED": "audit could not run or found blocking failures",
+    "E_RENDER_UNAVAILABLE": "no PPTX->PDF renderer detected",
+    "E_RENDER_FAILED": "renderer failed to produce a valid PDF",
+    "E_CONTRACT_UNRESOLVED": "output_contract placeholders/files unresolved",
+    "E_TIMEOUT": "external tool timed out",
+    "E_INTERNAL": "unexpected internal error",
+}
+
+
+def suggest_fix(msg: str, err_code: str | None = None) -> str:
+    text = f"{msg or ''} {err_code or ''}".lower()
+    if "no module named" in text and any(k in text for k in ("pptx", "lxml", "pil", "pillow")):
+        return "Install Python dependencies: `python3 -m pip install python-pptx lxml pillow`, or use the runtime scientific-python interpreter."
+    if "no module named" in text:
+        return "Install the missing package with `python3 -m pip install <package>`; the toolkit falls back gracefully for fitz/pypdf/openpyxl/pdfplumber when absent."
+    if "plan not found" in text or err_code == "E_PLAN_INVALID":
+        return "Run `deckctl init` or `deckctl draft-plan` to create a draft plan, then validate with `deckctl validate-plan <plan> --template <template>`."
+    if "template" in text and ("not found" in text or "no template" in text):
+        return "Pass `--template /input/<file>.pptx` explicitly or check `deckctl extract-source` candidate_templates."
+    if "renderer" in text or err_code in ("E_RENDER_UNAVAILABLE", "E_RENDER_FAILED"):
+        return "Run `deckctl doctor`; read environment/resources.yaml for office-renderer; pass `--renderer-cmd \"<cmd> {in} {out}\"` or set PGDECK_RENDERER_CMD."
+    if "overflow" in text or "too_small" in text or "fit" in text:
+        return "Shorten text or lower font floor; run `audit` to see the exact slide, then rebuild. `inplace` can grow/shrink text conservatively on an existing deck."
+    if "contract" in text:
+        return "Check result.json contract_fill.unresolved and verify-output --strict; fill missing literal fields or relax the placeholder in the plan."
+    if "timeout" in text:
+        return "Reduce page/PDF limits (use --quick / --no-render / smaller max pages) or run the tool manually with a longer timeout."
+    return "Inspect the JSON error and run `deckctl doctor`; the failing step can be rerun independently."
+
+
+def die(msg: str, code: int = 2, err_code: str | None = None, hint: str | None = None, extra: dict | None = None) -> "None":
+    ec = err_code or ("E_USAGE" if code == 2 else ("E_MISSING_DEP" if code == 3 else "E_INTERNAL"))
+    payload = {"ok": False, "error": msg, "error_code": ec, "hint": hint or suggest_fix(msg, ec)}
+    if extra:
+        payload.update(extra)
+    print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
     raise SystemExit(code)
 
 
 def warn(msg: str) -> None:
+    if os.environ.get("PGDECK_QUIET") in ("1", "true", "yes"):
+        return
     print(f"[warn] {msg}", file=sys.stderr)
+
+
+def make_temp_dir(prefix: str = "pgdeck_", base: str | None = None) -> str:
+    """Create a unique scratch directory with normal permissions.
+
+    Unlike tempfile.mkdtemp, this works in sandboxed Windows environments where
+    mkdtemp's restrictive ACL blocks the child process from listing its files.
+    """
+    import tempfile
+    import uuid
+    root = base or tempfile.gettempdir()
+    ensure_dir(root)
+    path = os.path.join(root, f"{prefix}{uuid.uuid4().hex[:10]}")
+    ensure_dir(path)
+    return path
 
 
 def ensure_dir(path: str) -> str:

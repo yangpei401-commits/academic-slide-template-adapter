@@ -21,8 +21,8 @@ import zipfile
 from typing import Any
 
 from . import ooxml, textfit
-from .util import (append_jsonl, die, emu_to_in, emu_to_pt, ensure_dir, in_to_emu, now_iso, pt_to_emu,
-                   read_json, sha256_file, sha256_text, slugify, write_json)
+from .util import (append_jsonl, die, emu_to_in, emu_to_pt, ensure_dir, in_to_emu, make_temp_dir, now_iso, pt_to_emu,
+                   read_json, run_cmd, sha256_file, sha256_text, slugify, which, write_json)
 
 try:
     from pptx import Presentation
@@ -443,15 +443,18 @@ def _base_sizes(template_report: dict, layout_part: str, slide_w_in: float, kind
     body = None
     if rl:
         for p in rl.get("placeholders", []):
-            sz = (p.get("default_sizes_pt") or {}).get(1)
+            ds = p.get("default_sizes_pt") or {}
+            sz = ds.get(1) or ds.get("1")
             if not sz:
                 continue
             if p["type"] in ("title", "ctrTitle") and title is None:
                 title = sz
             if p["type"] in ("body", "obj") and body is None:
                 body = sz
-    title = title or (ts.get("titleStyle") or {}).get(1) or default_title
-    body = body or (ts.get("bodyStyle") or {}).get(1) or default_body
+    ts_title = (ts.get("titleStyle") or {})
+    ts_body = (ts.get("bodyStyle") or {})
+    title = title or ts_title.get(1) or ts_title.get("1") or default_title
+    body = body or ts_body.get(1) or ts_body.get("1") or default_body
     return float(title), float(body)
 
 
@@ -662,6 +665,106 @@ def _compute_cover_crop(img_w: int, img_h: int, box_w: int, box_h: int, focal=(0
     return {"left": 0.0, "top": round(top, 5), "right": 0.0, "bottom": round(total - top, 5)}
 
 
+_ASSET_CACHE = {}
+_ASSET_CACHE_DIR = None
+
+
+def _asset_cache_dir():
+    global _ASSET_CACHE_DIR
+    if not _ASSET_CACHE_DIR:
+        import tempfile
+        _ASSET_CACHE_DIR = make_temp_dir("pgdeck_assets_")
+    return _ASSET_CACHE_DIR
+
+
+def _prepare_image(path: str):
+    """Normalise/convert an image for python-pptx; returns (path, info).
+
+    Handles SVG/EMF/WMF/PDF through available converters (cairosvg, inkscape,
+    LibreOffice/soffice, ImageMagick, pdftoppm) and converts CMYK/huge raster
+    images to RGB PNG. Returns the original path when no conversion is needed
+    or possible; never raises.
+    """
+    if not path or not os.path.exists(path):
+        return path, {}
+    if path in _ASSET_CACHE:
+        return _ASSET_CACHE[path]
+    ext = os.path.splitext(path)[1].lower()
+    cache = _asset_cache_dir()
+    base = re.sub(r"[^\w.\-]+", "_", os.path.splitext(os.path.basename(path))[0])[:50]
+    out = os.path.join(cache, base + ".png")
+    info = {}
+    try:
+        if ext in (".svg", ".emf", ".wmf", ".pdf"):
+            ok = False
+            if ext == ".svg":
+                try:
+                    import cairosvg  # type: ignore
+                    cairosvg.svg2png(url=path, write_to=out, output_width=1600)
+                    ok = os.path.exists(out) and os.path.getsize(out) > 200
+                    if ok:
+                        info = {"converted_from": ext, "tool": "cairosvg"}
+                except Exception:
+                    pass
+            if not ok and ext == ".pdf" and which("pdftoppm"):
+                r = run_cmd(["pdftoppm", "-png", "-r", "200", "-singlefile", path, os.path.splitext(out)[0]], timeout=120)
+                ok = r["returncode"] == 0 and os.path.exists(out)
+                if ok:
+                    info = {"converted_from": ext, "tool": "pdftoppm"}
+            if not ok and which("inkscape"):
+                r = run_cmd(["inkscape", path, "--export-type=png", "--export-filename=" + out], timeout=180)
+                ok = r["returncode"] == 0 and os.path.exists(out)
+                if ok:
+                    info = {"converted_from": ext, "tool": "inkscape"}
+            if not ok:
+                soff = which("soffice") or which("libreoffice")
+                if soff:
+                    import tempfile
+                    td = make_temp_dir("pgdeck_conv_")
+                    r = run_cmd([soff, "--headless", "--norestore", "--convert-to", "png", "--outdir", td, path], timeout=180)
+                    cands = [f for f in os.listdir(td) if f.lower().endswith(".png")]
+                    if r["returncode"] == 0 and cands:
+                        shutil.copyfile(os.path.join(td, cands[0]), out)
+                        ok = os.path.exists(out)
+                        if ok:
+                            info = {"converted_from": ext, "tool": os.path.basename(soff)}
+            if not ok and which("magick"):
+                r = run_cmd(["magick", path, out], timeout=180)
+                ok = r["returncode"] == 0 and os.path.exists(out)
+                if ok:
+                    info = {"converted_from": ext, "tool": "magick"}
+            if not ok and ext == ".svg" and which("rsvg-convert"):
+                r = run_cmd(["rsvg-convert", "-o", out, path], timeout=120)
+                ok = r["returncode"] == 0 and os.path.exists(out)
+                if ok:
+                    info = {"converted_from": ext, "tool": "rsvg-convert"}
+            if ok:
+                _ASSET_CACHE[path] = (out, info)
+                return out, info
+        else:
+            try:
+                from PIL import Image
+                with Image.open(path) as im:
+                    w, h = im.size
+                    bad_mode = im.mode in ("CMYK", "YCbCr", "LAB", "I;16", "F", "1")
+                    huge = max(w, h) > 4500 or (w * h) > 12_000_000
+                    if bad_mode or huge or ext in (".tif", ".tiff", ".bmp"):
+                        im2 = im.convert("RGB")
+                        if huge:
+                            scale = min(1.0, 4000.0 / max(w, h))
+                            im2 = im2.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+                        im2.save(out, "PNG")
+                        info = {"converted_from": ext, "tool": "pillow", "reason": "mode" if bad_mode else "size"}
+                        _ASSET_CACHE[path] = (out, info)
+                        return out, info
+            except Exception:
+                pass
+    except Exception as e:
+        info = {"conversion_error": f"{type(e).__name__}: {e}"}
+    _ASSET_CACHE[path] = (path, info)
+    return path, info
+
+
 def _image_px(path: str):
     try:
         from PIL import Image
@@ -669,6 +772,12 @@ def _image_px(path: str):
             return im.width, im.height
     except Exception:
         return None, None
+
+
+def _vector_unconverted(orig_path: str, new_path: str) -> bool:
+    """True when a vector source could not be rasterised and python-pptx cannot embed it directly."""
+    ext = os.path.splitext(str(orig_path or ""))[1].lower()
+    return ext in (".svg", ".emf", ".wmf") and os.path.abspath(str(new_path)) == os.path.abspath(str(orig_path))
 
 
 def _fill_image_placeholder(ph, img_path: str, focal=None, extra_crop=None):
@@ -912,6 +1021,12 @@ def _add_chart(slide, rect, spec, theme, latin_path, ea_path):
                                 Emu(crect["left"]), Emu(crect["top"]), Emu(crect["width"]), Emu(crect["height"]), data)
     chart = gf.chart
     chart.font.size = Pt(11)
+    try:
+        minor = ((theme or {}).get("fonts", {}).get("minor", {}) or {}).get("latin")
+        if minor:
+            chart.font.name = minor
+    except Exception:
+        pass
     if spec.get("title"):
         chart.has_title = True
         chart.chart_title.text_frame.text = str(spec["title"])
@@ -1152,16 +1267,99 @@ def _theme_font_paths(theme: dict, bold=False):
     return latin_path, ea_path, {"latin": latin_name, "ea": ea_hint}
 
 
+def _apply_run_language(prs, lang: str | None):
+    """Set a:rPr lang/altLang on runs lacking them so Office picks CJK vs Latin fonts correctly."""
+    code = "zh-CN" if str(lang or "").lower().startswith("zh") else ("en-US" if str(lang or "").lower().startswith("en") else None)
+    if not code:
+        return
+    alt = "en-US" if code.startswith("zh") else code
+    try:
+        for slide in prs.slides:
+            for el in slide._element.iter(qn("a:rPr")):
+                if not el.get("lang"):
+                    el.set("lang", code)
+                if not el.get("altLang"):
+                    el.set("altLang", alt)
+            if slide.has_notes_slide:
+                for el in slide.notes_slide._element.iter(qn("a:rPr")):
+                    if not el.get("lang"):
+                        el.set("lang", code)
+    except Exception:
+        pass
+
+
+def _resolve_fig_path(fpath, plan_path):
+    if fpath and not os.path.isabs(fpath):
+        cand = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(plan_path)), fpath))
+        if os.path.exists(cand):
+            return cand
+    return fpath
+
+
+def _add_figure_grid(slide, rect, figs, grid_spec, plan_path, theme, latin_path, ea_path):
+    """Place 2..6 figures in a grid inside rect, each contained with its own caption band."""
+    n = min(len(figs), 6)
+    cols, rows = None, None
+    if isinstance(grid_spec, list) and len(grid_spec) == 2:
+        cols, rows = int(grid_spec[0]), int(grid_spec[1])
+    elif isinstance(grid_spec, str):
+        g = grid_spec.lower().strip()
+        if g in ("row", "1xn") or g.startswith("row"):
+            cols, rows = n, 1
+        elif "x" in g:
+            try:
+                a, b = g.split("x", 1)
+                cols, rows = int(a), int(b)
+            except Exception:
+                cols = rows = None
+    if not cols or cols < 1:
+        cols = n if n <= 2 else (2 if n <= 4 else 3)
+    rows = rows or max(1, (n + cols - 1) // cols)
+    gap = int(0.12 * 914400)
+    cw = (rect["width"] - gap * (cols - 1)) // cols
+    ch = (rect["height"] - gap * (rows - 1)) // rows
+    placements = []
+    for i, fg in enumerate(figs[:n]):
+        r, c = divmod(i, cols)
+        cell = {"left": rect["left"] + c * (cw + gap), "top": rect["top"] + r * (ch + gap), "width": cw, "height": ch}
+        fp = _resolve_fig_path(fg.get("path"), plan_path)
+        if not fp or not os.path.exists(fp):
+            placements.append({"index": i, "error": f"figure file not found: {fg.get('path')}"})
+            continue
+        orig_fp = fp
+        fp, conv = _prepare_image(fp)
+        if _vector_unconverted(orig_fp, fp):
+            placements.append({"index": i, "error": f"vector figure could not be rasterised (no SVG/EMF converter): {fg.get('path')}"})
+            continue
+        cap_text = _caption_text(fg.get("caption"), fg.get("source_ref"))
+        cap_h = int(0.32 * 914400) if cap_text else 0
+        img_rect = dict(cell)
+        if cap_h:
+            img_rect["height"] = max(int(0.4 * 914400), cell["height"] - cap_h - int(0.04 * 914400))
+        mode = (fg.get("mode") or "contain").lower()
+        pic, crop = _add_picture_shape(slide, img_rect, fp, mode=mode, focal=fg.get("focal") or (0.5, 0.5),
+                                       extra_crop=fg.get("crop"))
+        _set_alt_text(pic, fg.get("alt") or ("Figure" + (": " + fg.get("caption") if fg.get("caption") else "")))
+        iw, ih = _image_px(fp)
+        if cap_text:
+            crect = {"left": cell["left"], "top": cell["top"] + cell["height"] - cap_h, "width": cell["width"], "height": cap_h}
+            _add_caption(slide, crect, cap_text, latin_path, ea_path, theme)
+        placements.append({"index": i, "path": os.path.basename(fp), "mode": mode, "px": [iw, ih],
+                           "box_in": [round(img_rect["width"] / 914400, 3), round(img_rect["height"] / 914400, 3)],
+                           "converted": conv or None, "caption": cap_text[:100] if cap_text else ""})
+    return placements, {"cols": cols, "rows": rows, "count": n}
+
+
 def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str, options=None) -> dict:
     from . import plan as plan_mod
     _require_pptx()
     options = options or {}
     plan = read_json(plan_path)
     if plan is None:
-        die(f"Plan not found: {plan_path}", 2)
+        die(f"Plan not found: {plan_path}", 2, err_code="E_NOT_FOUND")
     vrep = plan_mod.validate_plan(plan, plan_path=plan_path)
     if not vrep["ok"]:
-        die("Plan validation failed:\n" + plan_mod.format_report(vrep), 2)
+        die("Plan validation failed:\n" + plan_mod.format_report(vrep), 2, err_code="E_PLAN_INVALID")
     warns = _validate_plan(plan) + [f"plan: {w}" for w in vrep["warnings"]]
     ensure_dir(work_dir)
     ensure_dir(os.path.dirname(os.path.abspath(out_path)))
@@ -1280,6 +1478,9 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
         bullets = _paras_spec(sp.get("bullets"))
         columns = sp.get("columns")
         figure = sp.get("figure")
+        multi_figures = sp.get("figures") if isinstance(sp.get("figures"), list) else None
+        if multi_figures and not figure:
+            figure = multi_figures[0]
         table = sp.get("table")
         chart = sp.get("chart")
         metrics = sp.get("metrics")
@@ -1358,16 +1559,44 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
             elif not bullets:
                 exhibit_placed = True
 
+        # --- multi-figure grid ---
+        if multi_figures and len(multi_figures) > 1 and not exhibit_placed:
+            for grp in ("body", "picture"):
+                for brec in groups.get(grp, []):
+                    try:
+                        _remove_shape(brec["shape"])
+                    except Exception:
+                        pass
+                groups[grp] = []
+            placements, ginfo = _add_figure_grid(slide, content, multi_figures, sp.get("figure_grid") or sp.get("figures_layout"),
+                                                 plan_path, theme, latin_path, ea_path)
+            rec["fills"]["figures"] = {"grid": ginfo, "placements": placements}
+            add_change("multi_figure_grid", ginfo)
+            add_change("placeholder_fallback", {"role": "figures", "reason": "multi-figure grid uses the content rectangle"})
+            # slide-level caption if explicitly provided
+            if sp.get("caption"):
+                cap_text = _caption_text(sp.get("caption"), sp.get("source_ref"))
+                crect = {"left": content["left"], "top": content["top"] + content["height"] - int(0.34 * 914400),
+                         "width": content["width"], "height": int(0.34 * 914400)}
+                _add_caption(slide, crect, cap_text, latin_path, ea_path, theme)
+            exhibit_placed = True
+
         # --- figure ---
         if figure and not exhibit_placed:
-            fpath = figure.get("path")
-            if fpath and not os.path.isabs(fpath):
-                # resolve relative to plan file's directory
-                cand = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(plan_path)), fpath))
-                fpath = cand if os.path.exists(cand) else fpath
+            fpath = _resolve_fig_path(figure.get("path"), plan_path)
             if not fpath or not os.path.exists(fpath):
                 rec["warnings"].append(f"figure file not found: {figure.get('path')}")
             else:
+                orig_fpath = fpath
+                fpath, conv_info = _prepare_image(fpath)
+                if _vector_unconverted(orig_fpath, fpath):
+                    rec["warnings"].append(
+                        f"vector figure could not be rasterised (install cairosvg/inkscape/LibreOffice/ImageMagick) and was skipped: {figure.get('path')}")
+                    add_change("figure_skipped", {"role": "figure", "reason": "vector image unconverted", "path": os.path.basename(orig_fpath)})
+                    figure = None
+            if figure and figure.get("path") and fpath and os.path.exists(fpath):
+                if conv_info.get("converted_from"):
+                    add_change("asset_converted", {"from": conv_info.get("converted_from"), "tool": conv_info.get("tool")})
                 mode = (figure.get("mode") or ("cover" if groups["picture"] else "contain")).lower()
                 focal = figure.get("focal") or (0.5, 0.5)
                 extra_crop = figure.get("crop")
@@ -1643,6 +1872,86 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
             except Exception as e:
                 rec["warnings"].append(f"chart failed: {type(e).__name__}: {e}")
                 add_change("chart_failed", {"error": str(e)})
+                # fallback 1: render with matplotlib to PNG; fallback 2: native table
+                fb_ok = False
+                try:
+                    import matplotlib
+                    matplotlib.use("Agg")
+                    import matplotlib.pyplot as plt
+                    w = max(2.0, box["width"] / 914400.0)
+                    h = max(1.5, box["height"] / 914400.0)
+                    capex = _caption_text(chart.get("caption"), chart.get("source_ref"))
+                    if capex:
+                        h = max(1.2, h - 0.42)
+                    fig, ax = plt.subplots(figsize=(w, h), dpi=150)
+                    cats = chart.get("categories") or []
+                    series = chart.get("series") or []
+                    ctype = (chart.get("type") or "column").lower()
+                    import numpy as np
+                    for si, s in enumerate(series):
+                        vals = [float(v) for v in (s.get("values") or [])]
+                        xs = s.get("x_values") or chart.get("x_values") or list(range(len(vals)))
+                        lab = str(s.get("name") or f"Series {si+1}")
+                        if ctype == "pie":
+                            ax.pie(vals, labels=[str(c) for c in cats[:len(vals)]], autopct="%1.0f%%")
+                        elif ctype == "scatter":
+                            ax.scatter([float(x) for x in xs], vals, label=lab)
+                        elif ctype == "line":
+                            ax.plot(range(len(vals)), vals, marker="o", label=lab)
+                        elif ctype == "bar":
+                            ax.barh(range(len(vals)), vals, label=lab)
+                        else:
+                            ax.bar(range(len(vals)), vals, label=lab)
+                    if ctype not in ("pie", "scatter") and cats:
+                        ax.set_xticks(range(len(cats)))
+                        ax.set_xticklabels([str(c) for c in cats], fontsize=8)
+                    if ctype != "pie":
+                        if chart.get("title"):
+                            ax.set_title(str(chart.get("title")), fontsize=11)
+                        if chart.get("x_axis"):
+                            ax.set_xlabel(str(chart.get("x_axis")), fontsize=9)
+                        if chart.get("y_axis"):
+                            ax.set_ylabel(str(chart.get("y_axis")), fontsize=9)
+                        if len(series) > 1:
+                            ax.legend(fontsize=8)
+                        ax.tick_params(labelsize=8)
+                        ax.grid(True, alpha=0.25)
+                    fig.tight_layout()
+                    out_png = os.path.join(_asset_cache_dir(), f"chart_fallback_{abs(hash(str(chart))) % 100000}.png")
+                    fig.savefig(out_png, dpi=150)
+                    plt.close(fig)
+                    pic, _crop = _add_picture_shape(slide, box, out_png, mode="contain")
+                    _set_alt_text(pic, chart.get("alt") or ("Chart" + (": " + (chart.get("title") or chart.get("caption") or ""))))
+                    cinfo = {"fallback": "matplotlib_png", "error": str(e)}
+                    rec["fills"]["chart"] = cinfo
+                    add_change("chart_fallback", {"role": "chart", "method": "matplotlib_png"})
+                    fb_ok = True
+                except Exception as e2:
+                    rec["warnings"].append(f"chart matplotlib fallback failed: {type(e2).__name__}: {e2}")
+                if not fb_ok:
+                    try:
+                        cats = chart.get("categories") or []
+                        srs = chart.get("series") or []
+                        cols = ["Category"] + [str(s.get("name") or f"Series {i+1}") for i, s in enumerate(srs)]
+                        n = max([len(cats)] + [len(s.get("values") or []) for s in srs]) if (cats or srs) else 0
+                        rows = []
+                        for i in range(n):
+                            row = [str(cats[i]) if i < len(cats) else str(i + 1)]
+                            for s in srs:
+                                vals = s.get("values") or []
+                                row.append(str(vals[i]) if i < len(vals) else "")
+                            rows.append(row)
+                        tab_spec = {"columns": cols, "rows": rows, "caption": chart.get("caption"), "source_ref": chart.get("source_ref")}
+                        gf, tinfo = _add_table(slide, box, tab_spec, theme, latin_path, ea_path)
+                        if gf is not None:
+                            _set_alt_text(gf, chart.get("alt") or ("Chart data: " + (chart.get("title") or chart.get("caption") or "")))
+                            rec["fills"]["chart"] = {"fallback": "native_table", "error": str(e), "rows": tinfo.get("rows")}
+                            add_change("chart_fallback", {"role": "chart", "method": "native_table"})
+                            fb_ok = True
+                    except Exception as e3:
+                        rec["warnings"].append(f"chart table fallback failed: {type(e3).__name__}: {e3}")
+                if not fb_ok:
+                    rec["fills"]["chart"] = {"error": str(e), "fallback": "failed"}
             exhibit_placed = True
 
         # --- plain bullets (still not placed) ---
@@ -1733,6 +2042,7 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
         footer_log.append({"note": "page_numbers disabled and no footer text"})
 
     # ---------- save ----------
+    _apply_run_language(prs, meta.get("language"))
     prs.save(out_path)
     # verify it re-opens
     try:
@@ -2252,6 +2562,7 @@ def inplace_fix(deck_path: str, out_path: str, template_path: str | None, plan_p
             if made:
                 changes.append({"slide": si, "kind": "footer_slidenum_added", **made})
                 report_slides[si - 1]["changes"].append({"kind": "footer_slidenum_added", **made})
+    _apply_run_language(prs, meta.get("language"))
     prs.save(out_path)
     report = {
         "schema_version": "pgdeck-build/1.0",

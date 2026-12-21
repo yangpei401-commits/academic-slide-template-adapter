@@ -1,0 +1,15 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/pgdeck/contract_fill.schema.json",
+  "title": "pgdeck contract_fill section (inside result.json) v1.2",
+  "type": "object",
+  "required": ["contract_present", "contract_type", "fields_filled", "filled_paths", "unresolved"],
+  "properties": {
+    "contract_present": {"type": "boolean"},
+    "contract_type": {"type": ["string", "null"]},
+    "fields_filled": {"type": "integer", "minimum": 0},
+    "filled_paths": {"type": "array", "items": {"type": "string"}},
+    "unresolved": {"type": "array", "items": {"type": "string"}}
+  },
+  "additionalProperties": true
+}

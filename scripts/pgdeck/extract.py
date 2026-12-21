@@ -9,7 +9,7 @@ import zipfile
 from typing import Any
 
 from . import ooxml
-from .util import (append_jsonl, die, emu_to_in, ensure_dir, norm_ws, print_json, read_json, run_cmd,
+from .util import (append_jsonl, die, emu_to_in, ensure_dir, make_temp_dir, norm_ws, print_json, read_json, run_cmd,
                    sha256_file, slugify, which, write_json, now_iso)
 
 CAPTION_RE = re.compile(
@@ -199,6 +199,159 @@ def _fitz_pdf_assets(pdf: str, assets_dir: str, pages_dir: str, captions: list[d
         result.setdefault("notes", []).append(f"fitz asset extraction failed: {e}")
 
 
+def _bbox_lines(pdf: str, page: int):
+    """Return (page_w_pt, page_h_pt, [{text,x0,y0,x1,y1}]) via `pdftotext -bbox-layout`."""
+    if not which("pdftotext"):
+        return None, None, []
+    r = run_cmd(["pdftotext", "-bbox-layout", "-f", str(page), "-l", str(page), "-enc", "UTF-8", pdf, "-"], timeout=60)
+    if r["returncode"] != 0 or "<page" not in r["stdout"]:
+        return None, None, []
+    xml = r["stdout"]
+    m = re.search(r"<page[^>]*width=\"([0-9.]+)\"[^>]*height=\"([0-9.]+)\"", xml)
+    pw = float(m.group(1)) if m else None
+    ph = float(m.group(2)) if m else None
+    lines = []
+    for lm in re.finditer(r"<line[^>]*>(.*?)</line>", xml, re.DOTALL):
+        words = []
+        for wm in re.finditer(r"<word xMin=\"([0-9.]+)\" yMin=\"([0-9.]+)\" xMax=\"([0-9.]+)\" yMax=\"([0-9.]+)\">(.*?)</word>", lm.group(1), re.DOTALL):
+            words.append({"x0": float(wm.group(1)), "y0": float(wm.group(2)), "x1": float(wm.group(3)),
+                          "y1": float(wm.group(4)), "text": re.sub(r"<[^>]+>", "", wm.group(5))})
+        if not words:
+            continue
+        text = " ".join(w["text"] for w in words)
+        lines.append({"text": text, "x0": min(w["x0"] for w in words), "y0": min(w["y0"] for w in words),
+                      "x1": max(w["x1"] for w in words), "y1": max(w["y1"] for w in words)})
+    return pw, ph, lines
+
+
+def _poppler_pdf_assets(pdf: str, assets_dir: str, captions: list[dict], result: dict):
+    """Caption-guided crops using only Poppler + Pillow (no PyMuPDF required).
+
+    `pdftotext -bbox-layout` gives the caption line's position in PDF points; the page is
+    rasterised at 220 dpi with `pdftoppm` and cropped above (figures) or below (tables) the
+    caption, so the resulting asset does not include the caption text itself.
+    """
+    if not which("pdftoppm") or not which("pdftotext") or not captions:
+        return
+    try:
+        from PIL import Image
+    except Exception as e:
+        result.setdefault("notes", []).append(f"Pillow unavailable for poppler crops: {e}")
+        return
+    import tempfile
+    existing = {(fa.get("page"), fa.get("kind"), str(fa.get("number"))) for fa in result.get("figure_assets", [])}
+    by_page = {}
+    for c in captions:
+        key = (c.get("page"), c.get("kind"), str(c.get("number")))
+        if key not in existing:
+            by_page.setdefault(c.get("page"), []).append(c)
+    if not by_page:
+        return
+    tmpdir = make_temp_dir("pgdeck_crop_", base=assets_dir)
+    try:
+        for pno in sorted(by_page, key=lambda x: x or 0)[:24]:
+            if not pno or pno < 1:
+                continue
+            pw, ph, lines = _bbox_lines(pdf, pno)
+            prefix = os.path.join(tmpdir, f"pg{pno:02d}")
+            rr = run_cmd(["pdftoppm", "-png", "-r", "220", "-f", str(pno), "-l", str(pno), pdf, prefix], timeout=120)
+            pngs = sorted(f for f in os.listdir(tmpdir) if f.startswith(f"pg{pno:02d}") and f.lower().endswith(".png"))
+            if rr["returncode"] != 0 or not pngs:
+                continue
+            try:
+                im = Image.open(os.path.join(tmpdir, pngs[0])).convert("RGB")
+            except Exception:
+                continue
+            iw, ih = im.size
+            sx = iw / pw if pw else iw / 612.0
+            sy = ih / ph if ph else ih / 792.0
+            for c in by_page[pno]:
+                label = str(c.get("label", "")).split()[0].lower().rstrip(".")
+                num = str(c.get("number", "")).lower()
+                cap_line = None
+                for ln in lines:
+                    lt = ln["text"].strip().lower()
+                    if num and re.search(r"(^|\s)" + re.escape(num) + r"(\b|[^\d])", lt) and (
+                            label[:4] in lt or ("图" in lt and c.get("kind") != "table") or ("表" in lt and c.get("kind") == "table")):
+                        cap_line = ln
+                        break
+                if c.get("kind") == "table":
+                    if cap_line:
+                        y0, y1 = min(cap_line["y1"] + 3, ih - 10), ih * 0.97
+                        if y1 - y0 < ih * 0.10:
+                            y0, y1 = ih * 0.12, ih * 0.97
+                    else:
+                        y0, y1 = ih * 0.12, ih * 0.97
+                else:
+                    if cap_line:
+                        y0, y1 = ih * 0.035, max(cap_line["y0"] - 4, ih * 0.12)
+                        if y1 - y0 < ih * 0.14:
+                            y0, y1 = ih * 0.035, ih * 0.84
+                    else:
+                        y0, y1 = ih * 0.035, ih * 0.84
+                box = (int(max(0, iw * 0.02)), int(max(0, y0)), int(min(iw, iw * 0.98)), int(min(ih, y1)))
+                if box[3] - box[1] < 80 or box[2] - box[0] < 80:
+                    continue
+                crop = im.crop(box)
+                fn = f"crop_p{pno:02d}_{c.get('kind', 'figure')}{c.get('number', '')}.png"
+                fp = os.path.join(assets_dir, fn)
+                crop.save(fp, "PNG")
+                result.setdefault("figure_assets", []).append({
+                    "page": pno, "kind": c.get("kind"), "label": c.get("label"), "number": c.get("number"),
+                    "caption": c.get("text", "")[:160], "path": fp, "file": fn, "type": "page_crop",
+                    "method": "poppler_bbox", "dpi": 220, "px": [crop.width, crop.height],
+                    "bbox_pt": [round(box[0] / sx, 1), round(box[1] / sy, 1), round(box[2] / sx, 1), round(box[3] / sy, 1)],
+                    "embedded_image_candidates": [a["path"] for a in result.get("assets", []) if a.get("page") == pno][:4],
+                })
+        result.setdefault("tools", {})["poppler_bbox"] = True
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _table_rows_from_text(pages: list[str], captions: list[dict]) -> None:
+    """Attach rough tabular rows parsed from layout text after a `Table N` caption."""
+    if not pages:
+        return
+    for c in captions:
+        if c.get("kind") != "table":
+            continue
+        pno = c.get("page") or 1
+        if pno < 1 or pno > len(pages):
+            continue
+        lines = pages[pno - 1].splitlines()
+        start = None
+        num = str(c.get("number", ""))
+        for i, ln in enumerate(lines):
+            if re.search(r"(?i)\bTable\s*\.?\s*" + re.escape(num) + r"\b", ln) and i >= 0:
+                start = i
+                break
+        if start is None:
+            continue
+        rows, header = [], None
+        for ln in lines[start:start + 40]:
+            s = ln.strip()
+            if not s:
+                if rows:
+                    break
+                continue
+            if re.match(r"^(Figure|Fig\.?|Table|Tab\.?|\d+\.\s+[A-Z]|[A-Z][A-Za-z ]{3,}$)", s) and rows:
+                break
+            cells = [x.strip() for x in re.split(r"\s{2,}|\t|\s*\|\s*", s) if x.strip()]
+            if len(cells) >= 2:
+                # skip caption line itself
+                if header is None and re.match(r"(?i)^(Table|Tab\.?)\s*" + re.escape(num), cells[0]):
+                    continue
+                if header is None and len(cells) >= 2 and not any(re.search(r"\d", x) for x in cells[:2]):
+                    header = cells
+                else:
+                    rows.append(cells)
+        if rows or header:
+            c["rows"] = rows[:30]
+            if header:
+                c["header"] = header[:12]
+            c["_rows_heuristic"] = True
+
+
 def _extract_pdf_assets(pdf: str, page_count: int | None, assets_dir: str, pages_dir: str,
                         captions: list[dict], work: dict):
     """Extract embedded images and page renders with poppler; supplement with PyMuPDF (crops)."""
@@ -252,7 +405,93 @@ def _extract_pdf_assets(pdf: str, page_count: int | None, assets_dir: str, pages
                         result["page_renders"].append({"page": page, "path": os.path.join(pages_dir, fn)})
     # PyMuPDF supplement: embedded images if missing, caption-guided crops at 220 dpi
     _fitz_pdf_assets(pdf, assets_dir, pages_dir, captions, result)
+    # Poppler-only caption crops: works without PyMuPDF (bbox from pdftotext -bbox-layout)
+    try:
+        _poppler_pdf_assets(pdf, assets_dir, captions, result)
+    except Exception as e:
+        result.setdefault("notes", []).append(f"poppler bbox crops failed: {e}")
     return result
+
+
+def _ocr_pdf_pages(pdf: str, page_count: int | None, max_pages: int = 8):
+    """OCR rasterised pages with tesseract when no text layer exists (best effort)."""
+    if not which("tesseract") or not which("pdftoppm"):
+        return None
+    import tempfile
+    tmp = make_temp_dir("pgdeck_ocr_")
+    try:
+        lang_arg = "eng+chi_sim"
+        try:
+            lr = run_cmd(["tesseract", "--list-langs"], timeout=30)
+            avail = set((lr.get("stdout") or "").split() + (lr.get("stderr") or "").split())
+            if "chi_sim" not in avail:
+                lang_arg = "eng" if "eng" in avail else (sorted(a for a in avail if a.isalpha() and a != "osd")[:1] or ["eng"])[0]
+        except Exception:
+            lang_arg = "eng"
+        pages = []
+        n = min(page_count or 1, max_pages)
+        for p in range(1, n + 1):
+            prefix = os.path.join(tmp, f"p{p:02d}")
+            run_cmd(["pdftoppm", "-png", "-r", "150", "-f", str(p), "-l", str(p), pdf, prefix], timeout=90)
+            pngs = sorted(f for f in os.listdir(tmp) if f.startswith(f"p{p:02d}") and f.endswith(".png"))
+            if not pngs:
+                pages.append("")
+                continue
+            r = run_cmd(["tesseract", os.path.join(tmp, pngs[0]), "stdout", "-l", lang_arg], timeout=120)
+            pages.append(r["stdout"] if r["returncode"] == 0 else "")
+        return pages
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _read_xlsx(path: str):
+    """Read an xlsx workbook into [{name, rows}] with openpyxl or raw XML fallback."""
+    try:
+        import openpyxl  # type: ignore
+        wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+        out = []
+        for ws in wb.worksheets[:6]:
+            rows = []
+            for row in ws.iter_rows(values_only=True):
+                vals = ["" if v is None else str(v) for v in row]
+                if any(v.strip() for v in vals):
+                    rows.append(vals)
+                if len(rows) >= 100:
+                    break
+            out.append({"name": ws.title, "rows": rows})
+        return out
+    except Exception:
+        pass
+    try:
+        with zipfile.ZipFile(path) as z:
+            shared = []
+            if "xl/sharedStrings.xml" in z.namelist():
+                root = ooxml.etree.fromstring(z.read("xl/sharedStrings.xml"))
+                ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+                for si in root.findall("m:si", ns):
+                    shared.append("".join(t.text or "" for t in si.findall(".//m:t", ns)))
+            sheets = []
+            wb = ooxml.etree.fromstring(z.read("xl/workbook.xml"))
+            ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+            names = [s.get("name") for s in wb.findall(".//m:sheet", ns)]
+            sheet_files = sorted(n for n in z.namelist() if re.match(r"xl/worksheets/sheet\d+\.xml$", n))
+            for si, sf in enumerate(sheet_files[:6]):
+                root = ooxml.etree.fromstring(z.read(sf))
+                rows = []
+                for row in root.findall(".//m:row", ns)[:100]:
+                    vals = []
+                    for c in row.findall("m:c", ns):
+                        v = c.find("m:v", ns)
+                        val = v.text if v is not None else ""
+                        if c.get("t") == "s" and val and val.isdigit() and int(val) < len(shared):
+                            val = shared[int(val)]
+                        vals.append(val or "")
+                    if any(x.strip() for x in vals):
+                        rows.append(vals)
+                sheets.append({"name": names[si] if si < len(names) else sf, "rows": rows})
+            return sheets
+    except Exception:
+        return []
 
 
 def _read_docx(path: str) -> str:
@@ -324,8 +563,8 @@ def extract_source(input_dir: str, out_dir: str, render_pages: bool = True) -> d
             entry = {"path": fp, "rel": rel, "ext": ext, "size": size, "sha256": sha256_file(fp)}
             manifest["files"].append(entry)
             low = rel.lower()
-            if ext in (".pptx", ".potx", ".pptm", ".ppt"):
-                if "template" in low or "模板" in low or ext == ".potx":
+            if ext in (".pptx", ".potx", ".pptm", ".potm", ".ppt"):
+                if "template" in low or "模板" in low or ext in (".potx", ".potm"):
                     manifest["candidate_templates"].append(fp)
                 else:
                     manifest["candidate_decks"].append(fp)
@@ -333,11 +572,20 @@ def extract_source(input_dir: str, out_dir: str, render_pages: bool = True) -> d
             if ext == ".pdf":
                 pages = _pdf_pages_pdftotext(fp) or _pdf_pages_fitz(fp) or _pdf_pages_pypdf(fp)
                 method = "pdftotext" if pages is not None and which("pdftotext") else ("fitz" if _pdf_pages_fitz(fp) is not None else "pypdf")
-                if pages is None:
-                    manifest["warnings"].append(f"PDF text extraction failed for {rel}; try OCR tool if scanned.")
-                    pages = []
-                npages = _pdf_page_count(fp, pages)
+                npages = _pdf_page_count(fp, pages) if pages is not None else _pdf_page_count(fp, None)
+                if not pages or sum(len(p.strip()) for p in pages) < 20:
+                    ocr_pages = _ocr_pdf_pages(fp, npages, max_pages=8) if render_pages else None
+                    if ocr_pages and any(p.strip() for p in ocr_pages):
+                        pages = ocr_pages + [""] * max(0, (npages or len(ocr_pages)) - len(ocr_pages))
+                        method = "ocr:tesseract"
+                        manifest.setdefault("ocr_pages", []).append({"source": rel, "pages": len(ocr_pages), "tool": "tesseract"})
+                        manifest["warnings"].append(f"PDF {rel}: no text layer; OCR used (tesseract) — verify OCR text before citing.")
+                    else:
+                        manifest["warnings"].append(f"PDF text extraction failed for {rel}; try OCR tool if scanned.")
+                        if pages is None:
+                            pages = []
                 captions = detect_captions(pages)
+                _table_rows_from_text(pages, captions)
                 doc = {
                     "path": fp, "rel": rel, "kind": "pdf", "pages": npages or len(pages),
                     "text_method": method, "char_count": sum(len(p) for p in pages),
@@ -381,6 +629,7 @@ def extract_source(input_dir: str, out_dir: str, render_pages: bool = True) -> d
                     continue
                 pages = txt.split("\f") if "\f" in txt else [txt]
                 captions = detect_captions(pages)
+                _table_rows_from_text(pages, captions)
                 docs.append({"path": fp, "rel": rel, "kind": "text", "pages": len(pages), "char_count": len(txt),
                              "sha256": entry["sha256"], "captions": captions})
                 all_text.append(txt)
@@ -408,13 +657,39 @@ def extract_source(input_dir: str, out_dir: str, render_pages: bool = True) -> d
                     pass
                 manifest["images"].append({"path": fp, "rel": rel, "kind": "input_image", "sha256": entry["sha256"], **({"px": dims} if dims else {})})
                 continue
-            if ext == ".csv":
+            if ext in (".csv", ".tsv"):
                 try:
-                    with open(fp, "r", encoding="utf-8-sig", errors="replace") as f:
-                        lines = [f.readline().strip() for _ in range(6)]
-                    manifest.setdefault("tables_data", []).append({"path": fp, "rel": rel, "preview": lines})
-                except Exception:
-                    pass
+                    import csv as _csv
+                    delim = "\t" if ext == ".tsv" else ","
+                    with open(fp, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+                        rows = [[c.strip() for c in row] for row in _csv.reader(f, delimiter=delim)]
+                    rows = [r for r in rows if any(x for x in r)][:100]
+                    preview = [" | ".join(r) for r in rows[:6]]
+                    manifest.setdefault("tables_data", []).append({"path": fp, "rel": rel, "rows": rows, "preview": preview})
+                    if rows:
+                        _tno = len([t for t in manifest["tables"] if t.get("source") == rel]) + 1
+                        manifest["tables"].append({
+                            "source": rel, "kind": "table", "label": "CSV", "number": str(_tno), "page": 1,
+                            "text": f"{os.path.basename(rel)} ({len(rows)} rows)", "rows": rows[1:40],
+                            "header": rows[0][:12], "_rows_heuristic": False,
+                        })
+                except Exception as e:
+                    manifest["warnings"].append(f"Could not read {rel}: {e}")
+                continue
+            if ext in (".xlsx", ".xlsm"):
+                sheets = _read_xlsx(fp)
+                for sh in sheets:
+                    rows = sh.get("rows") or []
+                    if not rows:
+                        continue
+                    manifest.setdefault("tables_data", []).append({"path": fp, "rel": rel, "sheet": sh.get("name"), "rows": rows[:100],
+                                                                    "preview": [" | ".join(r) for r in rows[:6]]})
+                    _tno = len([t for t in manifest["tables"] if t.get("source") == rel]) + 1
+                    manifest["tables"].append({
+                        "source": rel, "kind": "table", "label": "Sheet", "number": str(_tno), "page": 1,
+                        "text": f"{os.path.basename(rel)} / {sh.get('name')} ({len(rows)} rows)",
+                        "rows": rows[1:40], "header": rows[0][:12], "_rows_heuristic": False,
+                    })
                 continue
             # JSON/YAML other inputs are inventoried only
     # attach image candidates (embedded images / caption-guided page crops) to figure & table captions

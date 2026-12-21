@@ -1,0 +1,20 @@
+{
+  "case_id": "synthetic-example-001",
+  "title": "Template-faithful slide adaptation (synthetic example)",
+  "language": "en",
+  "audience": "lab meeting",
+  "duration_min": 5,
+  "slide_count": 6,
+  "template": "synthetic_template.pptx",
+  "output_contract": {
+    "case_id": "<case_id>",
+    "status": "<status>",
+    "summary": "<summary>",
+    "deck_path": "<path to deck.pptx>",
+    "slide_count": "<int>",
+    "checks": {"render_status": "<render status>", "slide_count_target": "<slide_count_target>", "literal": "kept-as-is"},
+    "artifacts": {"presentation": "output/deck.pptx", "evidence_map": "output/page_evidence_map.json", "audit_report": "output/audit_report.json"},
+    "limitations": "<list>",
+    "uncertainty": "<list>"
+  }
+}

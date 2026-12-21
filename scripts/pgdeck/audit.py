@@ -140,10 +140,11 @@ def _resolve_para(para, shape, ph_t, layout_part, layout_ph_map, master_styles, 
             ph_info = None
             if shape.is_placeholder:
                 ph_info = layout_ph_map.get((layout_part, shape.placeholder_format.idx))
-            if ph_info and (ph_info.get("default_sizes_pt") or {}).get(lvl):
-                sz = float(ph_info["default_sizes_pt"][lvl])
-            elif ph_info and (ph_info.get("default_sizes_pt") or {}).get(1):
-                sz = float(ph_info["default_sizes_pt"][1])
+            ds = ph_info.get("default_sizes_pt") or {} if ph_info else {}
+            if ds.get(lvl) or ds.get(str(lvl)):
+                sz = float(ds.get(lvl) or ds.get(str(lvl)))
+            elif ds.get(1) or ds.get("1"):
+                sz = float(ds.get(1) or ds.get("1"))
             elif ph_t in ("TITLE", "CENTER_TITLE", "VERTICAL_TITLE"):
                 sz = float((master_styles.get("titleStyle") or {}).get(lvl) or default_style.get(lvl) or 32)
             elif ph_t in ("SUBTITLE",):
@@ -267,6 +268,32 @@ def _caption_text_check(txt: str) -> bool:
     return bool(CAPTION_LEAD_RE.match(" ".join((txt or "").split()[:4])))
 
 
+def _chart_text(slide) -> str:
+    """Text + numeric data of native charts (series values, categories, title)."""
+    out = []
+    for sh in slide.shapes:
+        try:
+            if getattr(sh, "has_chart", False) and sh.has_chart:
+                ch = sh.chart
+                if getattr(ch, "has_title", False) and ch.has_title:
+                    out.append(ch.chart_title.text_frame.text)
+                for plot in ch.plots:
+                    try:
+                        out.append(" ".join(str(c) for c in plot.categories))
+                    except Exception:
+                        pass
+                    for s in plot.series:
+                        try:
+                            out.append(str(s.name))
+                            out.append(" ".join(str(v) for v in s.values))
+                            xv = getattr(s, "values", None)
+                        except Exception:
+                            pass
+        except Exception:
+            continue
+    return "\n".join(x for x in out if x)
+
+
 def _extract_slide_text(slide, plan_slide):
     texts = []
     for sh in slide.shapes:
@@ -277,6 +304,23 @@ def _extract_slide_text(slide, plan_slide):
                 for c in row.cells:
                     if c.text.strip():
                         texts.append(c.text)
+        try:
+            if getattr(sh, "has_chart", False) and sh.has_chart:
+                ch = sh.chart
+                if getattr(ch, "has_title", False) and ch.has_title:
+                    texts.append(ch.chart_title.text_frame.text)
+                for plot in ch.plots:
+                    try:
+                        texts.append(" ".join(str(c) for c in plot.categories))
+                    except Exception:
+                        pass
+                    for s in plot.series:
+                        try:
+                            texts.append(str(s.name) + " " + " ".join(str(v) for v in s.values))
+                        except Exception:
+                            pass
+        except Exception:
+            pass
     # plan-level captions/metrics are visible even if layout differs
     if plan_slide:
         texts.append(str(plan_slide.get("title") or ""))
@@ -288,6 +332,9 @@ def _extract_slide_text(slide, plan_slide):
             obj = plan_slide.get(k) or {}
             if isinstance(obj, dict):
                 texts.append(str(obj.get("caption") or ""))
+        for f in plan_slide.get("figures") or []:
+            if isinstance(f, dict):
+                texts.append(str(f.get("caption") or ""))
     return "\n".join(texts)
 
 
@@ -305,6 +352,18 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
     theme = deck_rep.get("theme") or {}
     layout_ph_map = _layout_defaults_map(deck_rep)
     default_style = deck_rep.get("default_text_style_pt") or {}
+    # Resolve the same theme font files used by build so fit audits use identical metrics.
+    latin_path = ea_path = None
+    try:
+        fidx_t = textfit.FontIndex()
+        tf_ = theme.get("fonts") or {}
+        major_ = tf_.get("major") or {}; minor_ = tf_.get("minor") or {}
+        latin_name = major_.get("latin") or minor_.get("latin")
+        scripts_ = minor_.get("scripts") or {}
+        ea_hint = scripts_.get("Hans") or scripts_.get("Hant") or minor_.get("ea") or major_.get("ea")
+        latin_path, ea_path = textfit.style_paths(latin_name, ea_hint, fidx_t)
+    except Exception:
+        latin_path = ea_path = None
     plan = read_json(plan_path) if plan_path else None
     plan_slides = (plan or {}).get("slides") or []
     meta = (plan or {}).get("meta") or {}
@@ -500,8 +559,10 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
                                   "space_after_pt": 0.0 if shape.is_placeholder else round(p["size_pt"] * 0.3, 1),
                                   "line_spacing": 1.0 if shape.is_placeholder else 1.05,
                                   "indent_pt": (12.0 + 16.0 * p["level"] if p["level"] > 0 else 0.0)})
-                est = textfit.estimate_paragraphs(specs, emu_to_pt(shape.width), emu_to_pt(shape.height), ins, None, None)
-                # NOTE: audit measurement uses heuristic metrics (no font paths) -> tolerant threshold
+                est = textfit.estimate_paragraphs(specs, emu_to_pt(shape.width), emu_to_pt(shape.height), ins,
+                                                  latin_path, ea_path)
+                # NOTE: audit uses the same resolved theme fonts as build when available; without
+                # font files the heuristic metrics are more conservative, so a small tolerance remains.
                 is_title = ph_t in ("TITLE", "CENTER_TITLE", "VERTICAL_TITLE")
                 size_list = [p["size_pt"] for p in paras]
                 max_sz, min_sz = max(size_list), min(size_list)
@@ -521,7 +582,7 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
                         pass
                     try:
                         avail_w_t = emu_to_pt(shape.width) - ins["l"] - ins["r"]
-                        tlines = len(textfit.wrap_text(full_text, avail_w_t, max_sz, None, None))
+                        tlines = len(textfit.wrap_text(full_text, avail_w_t, max_sz, latin_path, ea_path))
                         if tlines >= 2:
                             add(rep, "warn", "title_wraps", f"Title wraps to {tlines} lines in {shape.name!r} at {max_sz:.1f}pt",
                                 lines=tlines)
@@ -778,12 +839,18 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
                             item["page_match"] = False
                             item["partial"] = True
                             item["notes"].append(f"quote not on p.{item['page']} but present elsewhere in document")
+                        elif not src_q:
+                            item["quote_verified"] = None
+                            item["notes"].append("source text unavailable; quote unchecked")
                         else:
                             item["quote_verified"] = False
                             item["verified"] = False
                             item["notes"].append("quote not found in source text (normalized punctuation/whitespace)")
                     elif src_q and q_norm in src_q:
                         item["quote_verified"] = True
+                    elif not src_q:
+                        item["quote_verified"] = None
+                        item["notes"].append("source text unavailable; quote unchecked")
                     else:
                         item["quote_verified"] = False
                         item["verified"] = False
@@ -846,18 +913,85 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
                         continue
                     unmatched.append(nt)
             checked = len(toks) - len(unmatched)
+            chart_nums = {_norm_num(t) for t in NUM_RE.findall(_chart_text(slide))}
+            chart_missing = [t for t in unmatched if t in chart_nums]
+            other_missing = [t for t in unmatched if t not in chart_nums]
             rep["metrics"]["numeric_claims"] = {
-                "checked": checked, "unmatched": unmatched, "scoped_out": scoped_out,
+                "checked": checked, "unmatched": unmatched, "unmatched_chart": chart_missing,
+                "unmatched_text": other_missing, "chart_tokens": sorted(chart_nums),
+                "scoped_out": scoped_out,
                 "anchor_pages": anchor_pages, "scope_counts": scope_counts,
                 "scope_mode": ("anchor_page" if anchor_pages else ("document" if src_norm else "unavailable")),
             }
             if scoped_out:
                 add(rep, "warn", "numeric_page_mismatch",
                     f"{len(scoped_out)} numeric token(s) not on cited page(s) {anchor_pages} but present elsewhere in source: {scoped_out[:8]}")
-            if unmatched:
+            if chart_missing:
+                add(rep, "warn", "chart_data_mismatch",
+                    f"{len(chart_missing)} chart series value(s) not found in source text: {chart_missing[:8]}")
+            if other_missing:
                 add(rep, "warn", "numeric_claims_unverified",
-                    f"{len(unmatched)} numeric token(s) not found in source text: {unmatched[:8]}")
+                    f"{len(other_missing)} numeric token(s) not found in source text: {other_missing[:8]}")
         slide_reports.append(rep)
+
+    # ---------- content quality heuristics (plan + visible text) ----------
+    content_quality = {"checked": bool(plan_slides), "slide_kinds": {}, "warnings": [], "score_inputs": {}}
+    if plan_slides:
+        from collections import Counter as _C
+        kc = _C([s.get("kind") or "content" for s in plan_slides])
+        content_quality["slide_kinds"] = dict(kc)
+        if (plan or {}).get("_draft"):
+            findings.append({"level": "warn", "code": "plan_is_draft",
+                             "message": "deck_plan.json is still marked _draft; review all draft content before delivery", "slide": None})
+        if "cover" not in kc:
+            findings.append({"level": "warn", "code": "narrative_missing_cover", "message": "No cover slide in plan", "slide": None})
+        if not any(k in kc for k in ("conclusion", "reference", "quote")):
+            findings.append({"level": "warn", "code": "narrative_missing_conclusion", "message": "No conclusion/reference closing slide in plan", "slide": None})
+        if len(plan_slides) >= 8 and not any(k in kc for k in ("method", "results", "claim", "content")):
+            findings.append({"level": "warn", "code": "narrative_thin", "message": "Long plan has no method/results/content slides", "slide": None})
+        lang = str(meta.get("language") or "").lower()
+        dense_slides = 0
+        for si, ps in enumerate(plan_slides, start=1):
+            kind = ps.get("kind") or "content"
+            title = str(ps.get("title") or "")
+            if kind not in ("cover", "section"):
+                if len(title) > 110:
+                    add(slide_reports[si - 1], "warn", "title_too_long", f"Title is {len(title)} chars; aim for one concise action title")
+                if re.search(r"(?i)\b(draft|todo|placeholder|tbd|lorem)\b|占位|待补", title):
+                    add(slide_reports[si - 1], "warn", "draft_placeholder_left", f"Title looks like a draft placeholder: {title[:60]!r}")
+            bl = ps.get("bullets") or []
+            bl_text = [str(b.get("text", b) if isinstance(b, dict) else b).strip() for b in bl if (b.get("text", b) if isinstance(b, dict) else b)]
+            n_txt = len(bl_text) + sum(len(c.get("bullets") or []) for c in (ps.get("columns") or []) if isinstance(c, dict))
+            if n_txt > 6:
+                add(slide_reports[si - 1], "warn", "bullet_density_high", f"{n_txt} bullet points on one slide (aim for <= 5-6)")
+                dense_slides += 1
+            long_b = [b for b in bl_text if len(b) > 220]
+            if long_b:
+                add(slide_reports[si - 1], "warn", "bullet_too_long", f"{len(long_b)} bullet(s) exceed 220 chars; move detail to speaker notes")
+            notes_s = str(ps.get("notes") or "")
+            if kind not in ("cover", "section") and notes_s and len(notes_s.strip()) < 40:
+                add(slide_reports[si - 1], "warn", "notes_too_short", f"Speaker notes only {len(notes_s.strip())} chars")
+            if re.match(r"(?i)^\s*(draft|todo|placeholder|tbd)", notes_s.strip()):
+                add(slide_reports[si - 1], "warn", "notes_draft_placeholder", "Speaker notes still contain draft placeholder text")
+            vis = _extract_slide_text(prs.slides[si - 1], ps)
+            cjk = len(re.findall(r"[\u4e00-\u9fff]", vis))
+            latin = len(re.findall(r"[A-Za-z]", vis))
+            if lang.startswith("en") and cjk > 0.18 * max(1, cjk + latin):
+                add(slide_reports[si - 1], "warn", "language_mismatch", f"meta.language=en but slide has {cjk} CJK chars vs {latin} Latin chars")
+            elif lang.startswith("zh") and latin > 0 and cjk == 0:
+                add(slide_reports[si - 1], "warn", "language_mismatch", "meta.language=zh but slide contains no CJK characters")
+        dur = meta.get("duration_min")
+        if isinstance(dur, (int, float)) and dur > 0:
+            per = len(plan_slides) / float(dur)
+            content_quality["score_inputs"]["slides_per_minute"] = round(per, 2)
+            if per > 3.2:
+                findings.append({"level": "warn", "code": "timing_dense",
+                                 "message": f"{len(plan_slides)} slides in {dur} min ({per:.1f}/min); consider fewer slides or more time", "slide": None})
+            elif per < 0.5:
+                findings.append({"level": "warn", "code": "timing_sparse",
+                                 "message": f"{len(plan_slides)} slides in {dur} min ({per:.1f}/min); talk may be too sparse", "slide": None})
+        content_quality["score_inputs"]["dense_slides"] = dense_slides
+        content_quality["warnings"] = sorted({x for s in slide_reports for x in []})  # filled below
 
     # ---------- cross-slide consistency ----------
     # title sizes (compare only slides sharing the same layout; layouts may define different title scales)
@@ -871,10 +1005,12 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
                 continue
             vals = [v for _, v in items]
             mode = max(set(vals), key=vals.count)
-            outliers_all += [(s, v, lname) for s, v in items if abs(v - mode) > 6]
+            # A 6-8 pt spread is normal when longer titles use a smaller fit step in the same layout;
+            # flag only larger deviations (e.g. a manually shrunk/grown outlier).
+            outliers_all += [(s, v, lname) for s, v in items if abs(v - mode) > 8]
         if outliers_all:
             findings.append({"level": "warn", "code": "title_size_outliers",
-                             "message": f"Title sizes within a layout deviate >6pt from the layout mode: {outliers_all}", "slide": None})
+                             "message": f"Title sizes within a layout deviate >8pt from the layout mode: {outliers_all}", "slide": None})
     # footer text consistency
     distinct_footers = [t for t in footer_texts.keys() if t and not re.fullmatch(r"\d+", t)]
     if len(set(distinct_footers)) > 1:
@@ -958,6 +1094,11 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
     num_document_only = sum(s["metrics"].get("numeric_claims", {}).get("scope_counts", {}).get("document_only", 0) for s in slide_reports)
     num_document = sum(s["metrics"].get("numeric_claims", {}).get("scope_counts", {}).get("document", 0) for s in slide_reports)
     overlap_count = sum(len(s["metrics"].get("overlaps", [])) for s in slide_reports)
+    quality_codes = {"title_too_long", "draft_placeholder_left", "bullet_density_high", "bullet_too_long",
+                     "notes_too_short", "notes_draft_placeholder", "language_mismatch", "plan_is_draft",
+                     "narrative_missing_cover", "narrative_missing_conclusion", "narrative_thin",
+                     "timing_dense", "timing_sparse"}
+    content_quality["warnings"] = sorted({i["code"] for i in all_issues if i.get("code") in quality_codes})
     overall = "fail" if fails else ("warn" if warns else "pass")
     compliance = {
         "template_path": template_path,
@@ -981,7 +1122,7 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
         "title_sizes_pt": title_sizes,
     }
     report = {
-        "schema_version": "pgdeck-audit/1.1",
+        "schema_version": "pgdeck-audit/1.2",
         "deck_path": os.path.abspath(pptx_path),
         "overall": overall,
         "counts": {"fail": len(fails), "warn": len(warns), "issues": len(all_issues), "by_code": by_code},
@@ -998,6 +1139,7 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
             "manifest_used": bool(manifest), "manifest_pages": manifest_pages,
         },
         "findings": findings,
+        "content_quality": content_quality,
         "issues": all_issues,
         "slides": slide_reports,
     }

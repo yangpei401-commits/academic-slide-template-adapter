@@ -354,7 +354,7 @@ def _distort_and_break(pptx_in: str, pptx_out: str):
     prs.save(pptx_out)
 
 
-def run_selftest(work_dir: str, keep: bool = False, quick: bool = False) -> dict:
+def run_selftest(work_dir: str, keep: bool = False, quick: bool = False, full: bool = False) -> dict:
     t0 = time.time()
     work = ensure_dir(os.path.abspath(work_dir))
     checks = []
@@ -449,7 +449,7 @@ def run_selftest(work_dir: str, keep: bool = False, quick: bool = False) -> dict
             pdf = os.path.join(wdir, "deck.pdf")
             previews = os.path.join(wdir, "previews")
             rcmd = f'"{sys.executable}" "{mock}" {{in}} {{out}}'
-            r_rep = render_mod.render_deck(pptx, pdf, previews, wdir, renderer_cmd=rcmd)
+            r_rep = render_mod.render_deck(pptx, pdf, previews, wdir, renderer_cmd=rcmd, mock_preview=True)
             check("mock render produces valid pdf + previews",
                   r_rep["status"] in ("ok", "warn") and r_rep.get("pages") == b_rep["slide_count"]
                   and (r_rep.get("previews") or {}).get("count") == b_rep["slide_count"],
@@ -517,6 +517,110 @@ def run_selftest(work_dir: str, keep: bool = False, quick: bool = False) -> dict
     except Exception as e:
         check("overlap fixture error", True, str(e))
     check("shape_overlap warning detected", overlap_ok, "")
+
+    # ---------- optional extended checks (--full) ----------
+    if full:
+        from . import draft as draft_mod
+        try:
+            lint = draft_mod.template_lint(tpl_rep)
+            check("template-lint runs on synthetic template", "issues" in lint and lint.get("stats", {}).get("layouts", 0) >= 1,
+                  f"issues={len(lint.get('issues', []))}")
+        except Exception as e:
+            check("template-lint runs on synthetic template", False, str(e))
+        try:
+            fw = os.path.join(work, "full_work")
+            ensure_dir(fw)
+            draft_plan = os.path.join(fw, "draft_plan.json")
+            src_man_obj = read_json(src_manifest)
+            dr = draft_mod.draft_plan(input_dir, draft_plan, fw, manifest=src_man_obj,
+                                      template_path=template, case_path=case_path)
+            vd = plan_mod.validate_plan(read_json(draft_plan), template_report=tpl_rep, plan_path=draft_plan)
+            check("draft-plan generates a valid plan", os.path.exists(draft_plan) and vd["ok"] and dr.get("slides", 0) >= 3,
+                  f"errors={vd['errors'][:3]}")
+        except Exception as e:
+            check("draft-plan generates a valid plan", False, str(e))
+        try:
+            # multi-figure grid build
+            mp = copy.deepcopy(plan)
+            mp["slides"][2].pop("figure", None)
+            mp["slides"][2]["figures"] = [
+                {"path": fig, "caption": "Figure 1. Response rises to 78% at day 14.", "source_ref": "p.1, Figure 1", "alt": "bar"},
+                {"path": chart_fig, "caption": "Figure 2. Ablation score by day.", "source_ref": "p.2, Figure 2", "alt": "line"},
+            ]
+            mp["slides"][2]["figure_grid"] = [2, 1]
+            mp_path = os.path.join(fw, "multi_plan.json")
+            write_json(mp_path, mp)
+            mb = build.build_deck(mp_path, template, os.path.join(fw, "multi.pptx"), fw)
+            figs = mb["slides"][2]["fills"].get("figures", {})
+            check("multi-figure grid places 2+ figures", (figs.get("grid") or {}).get("count") == 2
+                  and len([p for p in figs.get("placements", []) if p.get("path")]) == 2, figs.get("grid"))
+        except Exception as e:
+            check("multi-figure grid places 2+ figures", False, str(e))
+        try:
+            # unrenderable vector figure is skipped gracefully, not fatal
+            svgp = os.path.join(input_dir, "vector_unrenderable.svg")
+            with open(svgp, "w", encoding="utf-8") as f:
+                f.write('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"><rect width="100" height="80" fill="#2E75B6"/></svg>')
+            vp = copy.deepcopy(plan)
+            vp["slides"][2]["figure"]["path"] = svgp
+            vpp = os.path.join(fw, "vector_plan.json")
+            write_json(vpp, vp)
+            vb = build.build_deck(vpp, template, os.path.join(fw, "vector.pptx"), fw)
+            warns = " ".join(vb["slides"][2].get("warnings", []))
+            check("vector figure without converter degrades gracefully",
+                  os.path.exists(os.path.join(fw, "vector.pptx")) and ("vector figure" in warns or not any(
+                      c["kind"] == "figure" for c in vb["change_log"])), warns[:120])
+        except Exception as e:
+            check("vector figure without converter degrades gracefully", False, str(e))
+        try:
+            # chart data mismatch is flagged by audit
+            cplan = copy.deepcopy(plan)
+            cplan["slides"][4]["chart"]["series"][0]["values"] = [991, 992, 993, 994]
+            cpp = os.path.join(fw, "chart_mismatch_plan.json")
+            write_json(cpp, cplan)
+            build.build_deck(cpp, template, os.path.join(fw, "chart_mismatch.pptx"), fw)
+            ca = audit.audit_deck(os.path.join(fw, "chart_mismatch.pptx"), template, cpp, src_manifest, fw)
+            check("chart_data_mismatch detected", any(i["code"] == "chart_data_mismatch" for i in ca["issues"]),
+                  sorted({i["code"] for i in ca["issues"]}))
+        except Exception as e:
+            check("chart_data_mismatch detected", False, str(e))
+        try:
+            # Chinese keys + nested list-of-dict + absolute /app/output path contract
+            ccase = os.path.join(fw, "case_cn.json")
+            write_json(ccase, {"case_id": "synthetic-cn-001", "output_contract": {
+                "案例编号": "<case_id>", "状态": "<status>", "幻灯片数量": "<int>", "演示文稿路径": "<path to deck.pptx>",
+                "文件清单": [{"名称": "演示", "路径": "/app/output/deck.pptx"}],
+                "检查": {"页数": "<slide_count_target>", "字面量": "kept-as-is"}}})
+            cfo = os.path.join(fw, "out_cn")
+            cres = finalize.finalize(ccase, plan_path, pptx, os.path.join(wdir, "deck.pdf") if os.path.exists(os.path.join(wdir, "deck.pdf")) else None,
+                                     os.path.join(wdir, "previews") if os.path.isdir(os.path.join(wdir, "previews")) else None, wdir, cfo)
+            cv = finalize.verify_output(cfo, ccase)
+            check("Chinese/nested/absolute contract filled and verified",
+                  cv["ok"] and not (cres.get("contract_fill") or {}).get("unresolved")
+                  and cres.get("案例编号") == "synthetic-cn-001" and isinstance(cres.get("幻灯片数量"), int),
+                  f"unresolved={(cres.get('contract_fill') or {}).get('unresolved')} failures={cv['failures'][:2]}")
+        except Exception as e:
+            check("Chinese/nested/absolute contract filled and verified", False, str(e))
+        try:
+            # non-ASCII output path
+            nadir = ensure_dir(os.path.join(fw, "非ASCII 路径", "输出"))
+            nb = build.build_deck(plan_path, template, os.path.join(nadir, "演示 deck.pptx"), nadir)
+            check("non-ASCII output path works", os.path.exists(os.path.join(nadir, "演示 deck.pptx")) and nb["slide_count"] == 6, "")
+        except Exception as e:
+            check("non-ASCII output path works", False, str(e))
+        try:
+            import ast
+            bad = []
+            sdir = os.path.dirname(os.path.abspath(__file__))
+            for fn in sorted(os.listdir(sdir)):
+                if fn.endswith(".py"):
+                    try:
+                        ast.parse(open(os.path.join(sdir, fn), encoding="utf-8").read(), feature_version=(3, 9))
+                    except SyntaxError as e:
+                        bad.append(f"{fn}:{e.lineno}")
+            check("scripts parse with Python 3.9 syntax", not bad, str(bad))
+        except Exception as e:
+            check("scripts parse with Python 3.9 syntax", False, str(e))
 
     rep = {
         "ok": all(c["ok"] for c in checks),

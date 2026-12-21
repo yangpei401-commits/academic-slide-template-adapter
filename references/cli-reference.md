@@ -158,3 +158,79 @@ deckctl.py pipeline --input-dir /input [--template T] --plan /app/work/deck_plan
 ```
 
 Runs extract-source (if needed) → inspect-template (uses `--template`, `case.json` template field, or the first candidate; also writes `template_brief.md`) → build → audit → render → finalize → verify-output. Returns one summary JSON including `contract_unresolved`. Convenient after the plan is written or for re-running the whole chain after edits.
+
+## v1.2 commands and options
+
+### Global
+
+- `deckctl.py --version` → `pgdeck 1.2.0`.
+- `deckctl.py --quiet <cmd>` (or `PGDECK_QUIET=1`) suppresses non-essential stderr warnings; JSON summaries are still printed.
+- Fatal errors are JSON on stderr with `error_code` + `hint`; see `references/error-codes.md`. Unexpected exceptions also write `work/error_report.json` when a work dir is known.
+
+### `init`
+
+```bash
+deckctl.py init --input-dir /input --work-dir /app/work --out-dir /app/output \
+    [--case case.json] [--template T] [--slides N] [--language en|zh] [--no-render]
+```
+
+One-call bootstrap: capabilities (`doctor.json`) → `extract-source` → template `inspect-template` → `template-lint` → `draft-plan` (+ `plan-autofix`) → `validate-plan`. Writes `work/deck_plan.json` marked `_draft: true` and prints source/template/constraint summary + advice. It parses slide count/duration/audience/language/template from `case.json` and `task.md` synonyms when present; it never invents scientific content. Review/rewrite the draft plan before building. Exit 0 even if the draft validates with warnings; `--strict` makes validation errors exit 1.
+
+### `template-lint`
+
+```bash
+deckctl.py template-lint <template.pptx|potx|potm> --out DIR
+```
+
+Inspects the template and writes `template_lint.json/.md` (in `--out` or the template directory). Reports layouts, masters, theme colors, layouts without title/content, duplicate placeholder idx, missing picture placeholder, theme font gaps, unusual aspect and latent footer geometry. Exit 1 only on `error`-level issues (`no_layouts`/`no_report`).
+
+### `draft-plan` / `plan-autofix`
+
+```bash
+deckctl.py draft-plan --input-dir /input --out work/deck_plan.json --work work \
+    [--manifest work/source/source_manifest.json] [--case case.json] [--template T] \
+    [--slides N] [--language en|zh] [--no-render] [--no-adjust-target] [--strict]
+deckctl.py plan-autofix work/deck_plan.json [--manifest manifest.json] [--template T] \
+    [--out fixed_plan.json | --write] [--adjust-target]
+```
+
+`draft-plan` extracts when no manifest is given, chooses a template, derives constraints, proposes cover/claim/headings/figures/tables/chart/limitations/conclusion/reference slides from extracted lines/placeholders/captions, materialises image candidates into `work/assets/`, and pads/trims to the target count. Output is conservative and marked `_draft`. `plan-autofix` fills mechanical omissions only: ids/kinds/titles, exhibit captions/source_ref/alt, evidence anchors from captions (fallback `p.1`), draft notes placeholders, and optionally adjusts `slide_count_target`.
+
+### `route`
+
+```bash
+deckctl.py route --input-dir /input [--template T] [--case case.json] [--out route.json]
+```
+
+Finds the starting deck and decides `inplace` when every slide already uses a target-template layout name and slide sizes match (within 0.05 in), else `rebuild`/`build` with a reason and counts. Used by `pipeline --mode auto`.
+
+### `pipeline` v1.2 options
+
+```bash
+deckctl.py pipeline ... [--mode auto|build|inplace] [--draft-plan] [--slides N] [--language en|zh]
+```
+
+- `--mode auto` (default): route → `inplace` when safe, otherwise `build` (requires a plan).
+- `--mode inplace`: force in-place repair on the detected starting deck.
+- `--draft-plan`: if `--plan` does not exist, generate a draft plan first (still marked `_draft`).
+- Writes `template_brief.json` and `template_lint.json` in the work dir, includes `mode`, `route` and `elapsed_s` in the summary.
+
+### `render` v1.2
+
+Renderer discovery now also parses `environment/resources.yaml` (explicit path, `/input/environment/...`, `/app/...`, cwd) for absolute tool paths and command templates containing `{in}/{input}/{out}/{output}/{outdir}/{out_dir}` or `$IN/$INPUT/$OUT/$OUTPUT/$OUTDIR`. Custom templates are tried before built-in guesses and accept any valid PDF produced in the working directory. The report records `renderer.source`, `cmd_template`, helper attempts, `mock_preview`, and performs PDF edge-clipping checks when `pdftotext -bbox` is available. `mock_preview` is set automatically for the synthetic `mock_render.py` script so text-only mock PDFs do not false-fail image checks. CLI exit code is 1 when `status == "failed"`; JSON summary still printed.
+
+### `verify-output --strict`
+
+`verify-output OUT --case case.json --strict` adds failures for unresolved contract placeholders, render status other than `ok`, missing PDF deliverable, missing previews and `output_manifest.json` mismatches/missing. Non-strict keeps these as warnings.
+
+### `selftest --full`
+
+`selftest --work DIR [--quick] [--full]` — base checks 20; `--full` adds 8: template-lint, draft-plan validity, multi-figure grid, vector figure graceful skip, `chart_data_mismatch`, Chinese/nested/absolute contract, non-ASCII output path, Python 3.9 syntax parse of all modules. Writes `selftest_report.json/.md`.
+
+### `benchmark`
+
+```bash
+deckctl.py benchmark --work DIR [--quick]
+```
+
+Generates synthetic template/source/plan/case in `DIR`, builds a deliberately naive python-pptx baseline (default 4:3 template, text boxes, stretched fixed-size picture, no notes/contract) and pgdeck on the same inputs, audits both, optionally renders both with the mock renderer. Writes `benchmark.json/.md` with build time, audit counts, rework pages, placeholder inheritance %, linked table/chart, max image aspect error, evidence/numeric counts, render status and delta. **Synthetic only; not a platform score.** Exits 1 if pgdeck audit has failures.

@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://example.local/pgdeck/deck_plan.schema.json",
-  "title": "pgdeck deck plan v1.1",
+  "title": "pgdeck deck plan v1.2",
   "type": "object",
   "required": ["slides"],
   "properties": {
@@ -157,6 +157,14 @@
         "bullets": {"type": "array", "items": {"$ref": "#/definitions/bullet"}},
         "columns": {"type": "array", "items": {"$ref": "#/definitions/column"}, "minItems": 2, "maxItems": 2},
         "figure": {"$ref": "#/definitions/figure"},
+        "figures": {"type": "array", "items": {"$ref": "#/definitions/figure"}, "minItems": 1, "maxItems": 6,
+                    "description": "Multi-figure slide (2-6 images) laid out in a caption-per-figure grid; overrides figure when both are given."},
+        "figure_grid": {"oneOf": [{"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 6}, "minItems": 2, "maxItems": 2},
+                                   {"type": "string", "enum": ["auto", "1x2", "2x1", "2x2", "2x3", "3x2"]},
+                                   {"type": "integer", "minimum": 1, "maximum": 3}],
+                        "description": "Grid for figures: [cols, rows], '2x1', or column count."},
+        "figures_layout": {"oneOf": [{"type": "array"}, {"type": "string"}, {"type": "integer"}],
+                           "description": "Alias of figure_grid accepted by validate-plan/build."},
         "table": {"$ref": "#/definitions/table"},
         "chart": {"$ref": "#/definitions/chart"},
         "metrics": {"type": "array", "items": {"$ref": "#/definitions/metric"}, "maxItems": 4},

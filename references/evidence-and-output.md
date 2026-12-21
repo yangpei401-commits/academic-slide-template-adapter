@@ -108,4 +108,17 @@ Never change `status` manually to make it look better; explain limitations in th
 
 ## 6. Reproducibility record
 
-`build_report.json` (layout choice + scores, placeholder fills, fallbacks, fit decisions, removed placeholders), `change_log.json` (all runs with plan sha256 and timestamps), `run_log.jsonl` (commands with timings), `template_report.json` (template sha256, theme, layouts), `audit_report.json` (independent checks), `render_report.json` (renderer commands/attempts, PDF hash, fonts, page checks), and source/template/plan hashes in `result.json` together allow another person to re-run the pipeline and compare outputs page by page.
+`build_report.json` (layout choice + scores, placeholder fills, fallbacks, fit decisions, removed placeholders), `change_log.json` (all runs with plan sha256 and timestamps), `run_log.jsonl` (commands with timings), `template_report.json` (template sha256, theme, layouts), `audit_report.json` (independent checks), `render_report.json` (renderer commands/attempts, PDF hash, fonts, page checks), and source/template/plan hashes in `result.json` together allow another person to re-run the pipeline and compare outputs page by page. `output_manifest.json` records `path`, `bytes` and `sha256` of every delivered output file; `verify-output` checks it when present.
+
+## 7. v1.2 contract and output details
+
+- **Contract shapes**: nested dict/list, Chinese or English keys, typed placeholders (`<int>`, `<float>`, `<bool>`, `<list>`), absolute `/app/output/...` or `output/`-prefixed file targets, and literal values (kept as-is). Aliases include `主结果`/`main_result`/`primary_result`, `文件清单`/`deliverables`/`files`, `证据映射`/`evidence_map`, `讲稿`/`speaker_notes`, `模板报告`, `审计报告`, `渲染报告`, `变更记录`, `来源`, `不确定性`, `限制`, `案例编号`, `状态`, `摘要`, `页数`, `目标页数`, `渲染状态` and English equivalents. Filled paths are listed in `contract_fill.filled_paths`; anything unresolved is listed in `contract_fill.unresolved` and is a warning (failure under `--strict`).
+- **Standard aliases in `result.json`**: alongside legacy fields (`deliverables`, `template_compliance`, `evidence_verification`, `render_check`, `sources`, `uncertainty`, `limitations`, `change_log`, reports), v1.2 writes `main_result`, `evidence`, `rendering`, `files`, `template`, `audit`; these are additive and keep old consumers working.
+- **Strict verification**: `verify-output --strict` fails on unresolved contract placeholders, non-ok render status, missing PDF, missing previews, or manifest mismatches. Without `--strict` these remain warnings; `audit` failures are always failures.
+- **Output manifest**: `output_manifest.json` is written after `result.json`; it excludes itself. If you copy/edit an output file manually, the manifest check will flag a mismatch (re-run `finalize`/`verify-output` instead of hand-editing).
+- **Quotes without source text**: if `audit` receives no manifest or no source text, quote verification is marked unchecked (`quote_verified: null`) instead of failing. Anchor/label checks still run when a manifest is supplied.
+- **Evidence map**: slide entries include `exhibits.figure`, `exhibits.figures` (multi-figure list), `exhibits.table`, `exhibits.chart`; audit issue codes are attached per slide.
+
+## 8. Content-quality warning codes (v1.2)
+
+`plan_is_draft`, `draft_placeholder_left`, `narrative_missing_cover`, `narrative_missing_conclusion`, `narrative_thin`, `title_too_long`, `bullet_density_high`, `bullet_too_long`, `notes_too_short`, `notes_draft_placeholder`, `language_mismatch`, `timing_dense`, `timing_sparse`. They are heuristic `warn` findings (not `fail`) and recorded in `audit_report.json.content_quality`; fix them when cheap, or explain in `limitations`/`uncertainty` if intentional.

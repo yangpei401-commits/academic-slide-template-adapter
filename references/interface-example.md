@@ -184,3 +184,7 @@ Illustrative `result.json` excerpt (values are synthetic):
 ```
 
 If the renderer is unavailable, `status` becomes `partial`, `render_check.status` is `unavailable`, `limitations` names the reason, and the PPTX/audit/evidence map are still delivered.
+
+## v1.2 result additions
+
+`result.json` also includes additive standard aliases (`main_result`, `evidence`, `rendering`, `files`, `template`, `audit`), `contract_fill` and `output_manifest.json` hashes every delivered file. A Chinese/nested/absolute contract example is in `templates/contracts/example_contract.json`; contract aliases (`案例编号`, `状态`, `摘要`, `幻灯片数量`, `演示文稿路径`, `主结果`, `文件清单`, `检查`, `限制`, `不确定性`) are mapped semantically, literals are preserved, and `<int>`/`<list>` placeholders are coerced. `verify-output --strict` additionally fails on unresolved placeholders, non-ok render status, missing PDF/previews, or a manifest mismatch; the non-strict mode lists them as warnings. The JSON field contract is documented in `templates/schemas/result.schema.json`.
