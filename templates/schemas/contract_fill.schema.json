@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://example.local/pgdeck/contract_fill.schema.json",
-  "title": "pgdeck contract_fill section (inside result.json) v1.2",
+  "title": "pgdeck contract_fill section (inside result.json) v1.3",
   "type": "object",
   "required": ["contract_present", "contract_type", "fields_filled", "filled_paths", "unresolved"],
   "properties": {

@@ -87,3 +87,14 @@
 - **Scanned PDF OCR used**: `ocr_pages` and a warning are recorded; tesseract uses `eng` when `chi_sim` is unavailable. Verify OCR text before citing; otherwise record unreadable pages as uncertainty.
 - **Unexpected error**: read `work/error_report.json` (`error_code: E_INTERNAL`, hint); partial `work` reports/decks are preserved; rerun the failing command after fixing the cause.
 - **`make_temp_dir` / Windows permissions**: the toolkit avoids `tempfile.mkdtemp` restrictive ACLs; if a custom environment blocks scratch writes, pass `--work` under a writable directory.
+
+## v1.3 failure modes
+
+- **Mock render `status=warn` vs `ok`**: v1.3 marks Type3/mock font notices and mock-only image notes as `info`; if a real render reports `warn`, inspect `font_diagnostics` and actual PDF fonts (`pdffonts`/pypdf) — only non-Type3 non-embedded fonts, low coverage, blank preview or edge text should remain warnings.
+- **`preview_content_near_edge`**: dark pixels touch the preview border; check whether it is a design bleed/footer or real clipping (skipped for full dark backgrounds). Open the preview before changing layout.
+- **`failed` + `pdf_export_failed`**: the renderer command exited non-zero/timed out or did not write a valid PDF; inspect `render_report.json.attempts` (command paths only) and test the renderer manually. `unavailable` means no renderer was discovered; pass `--renderer-cmd`/`PGDECK_RENDERER_CMD` or fix `resources.yaml`.
+- **Complex starting-deck objects**: run `extract-deck --render`; per-object `complex_sNN_k.png` crops are stored under `assets/` and listed in `complex_fallbacks`/`fallback_image`. If the renderer is unavailable, the report flags `complex_shapes` but cannot crop; use `inplace` when the deck already uses the target template or record the limitation.
+- **OCR confidence**: `ocr_pages` entries include `confidence`, `low_confidence_pages`, `languages`; low-confidence pages trigger an extra warning. Verify numbers/text from those pages or record uncertainty.
+- **Chinese wraps into punctuation at line start**: v1.3 `textfit._tokenize` binds closing punctuation to the previous token and opening punctuation to the next; if a custom engine still breaks differently, rely on rendered previews and shorten text.
+- **Contract field `<...>` unresolved with novel key**: extension-first inference covers `.pptx/.pdf/.json/.md/.png` and `executive_summary`/`list`; for other novel keys add a standard alias in the contract or record the unresolved field in limitations.
+- **Real renderer calibration**: see `docs/renderer-compatibility.md`; the local suite uses a synthetic matplotlib PDF/PNG stand-in and does not prove Office rendering fidelity.

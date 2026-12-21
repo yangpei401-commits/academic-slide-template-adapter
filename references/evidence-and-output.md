@@ -54,7 +54,7 @@ Standard top-level fields always present:
 
 | Field | Meaning |
 |---|---|
-| `schema_version` | `pgdeck-result/1.1` |
+| `schema_version` | `pgdeck-result/1.3` |
 | `case_id` | from `case.json` / plan / file name |
 | `status` | `success` \| `partial` \| `failed` (computed honestly, see below) |
 | `summary` | one-line status metrics |
@@ -122,3 +122,11 @@ Never change `status` manually to make it look better; explain limitations in th
 ## 8. Content-quality warning codes (v1.2)
 
 `plan_is_draft`, `draft_placeholder_left`, `narrative_missing_cover`, `narrative_missing_conclusion`, `narrative_thin`, `title_too_long`, `bullet_density_high`, `bullet_too_long`, `notes_too_short`, `notes_draft_placeholder`, `language_mismatch`, `timing_dense`, `timing_sparse`. They are heuristic `warn` findings (not `fail`) and recorded in `audit_report.json.content_quality`; fix them when cheap, or explain in `limitations`/`uncertainty` if intentional.
+
+## 9. v1.3 result and contract additions
+
+- `result.json` adds `executive_summary` (`status`, `slide_count`, `slide_count_target`, `audit_fails`, `audit_warns`, `render_status`, `render_pages`, `contract_fields_filled`, `contract_unresolved`, `key_limitations`, `headline`), `primary_limitations` (first 8) and `status_rationale` (audit counts, render status/pages, page count match, preview count, status rule). These are additive; `summary` remains a string.
+- Extension-first contract inference: a placeholder naming a file type maps even when its key is novel — `<presentation.pptx>`/`<...ppt...>` → deck path, `<audit.json>` → audit report, `<render.json>` → render report, `<evidence.json>` → page evidence map, `<executive_summary>` → executive summary object, `<list>` on a list-mapped key → list; `<...png...>` → previews. Literal values still win when they do not match a placeholder pattern.
+- New aliases: `执行摘要`, `结果摘要`, `主要限制`, `关键限制`, `幻灯片文件`, `演示文件`, plus existing Chinese/English sets.
+- `source_manifest` schema `pgdeck-source/1.2`; OCR entries include `confidence`, `low_confidence_pages`, `languages`; starting deck schema `pgdeck-starting-deck/1.2` with `complex_fallbacks`; audit `pgdeck-audit/1.3`, render `pgdeck-render/1.3`.
+- `pipeline` prints `timings_s` (`extract_s`, `template_s`, `build_s`, `audit_s`, `render_s`, `finalize_s`); benchmark reports ablation results (synthetic, not a score).

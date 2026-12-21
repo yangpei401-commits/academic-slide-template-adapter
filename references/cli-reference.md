@@ -56,7 +56,7 @@ deckctl.py extract-deck <starting_deck.pptx> --out WORK_DIR/starting [--render] 
 
 Requires `python-pptx`. Writes `starting_deck.json`, `starting_plan_skeleton.json`, `starting_deck.md`, and `assets/` (pictures). Extracts per slide: layout name, shape list (text paragraphs with levels/font sizes, tables, charts with categories/series, picture files with px/crop), notes, and a best-effort plan skeleton with `_needs_review: true`.
 
-Detects complex constructs per shape (`group`, `connector`, `smartart`, `ole_object`, `custom_geometry`) and records `complex_shapes` + `complex_shape_count` in `starting_deck.json`. With `--render`, renders the starting deck through the normal render pipeline (`starting_deck.pdf`, `starting_pages/slide-XX.png`), stores `rendered` status in the report and adds `page_render` / `_page_render` to slides and skeleton for controlled image fallback.
+Detects complex constructs per shape (`group`, `connector`, `smartart`, `ole_object`, `custom_geometry`) and records `complex_shapes` + `complex_shape_count` in `starting_deck.json`. With `--render`, renders the starting deck through the normal render pipeline (`starting_deck.pdf`, `starting_pages/slide-XX.png`), stores `rendered` status in the report, adds `page_render` / `_page_render` to slides and skeleton, and (v1.3) crops each complex shape from the rendered page into `assets/complex_sNN_k.png` with `fallback_image` on the shape and `complex_fallbacks` in `starting_deck.json`/Markdown for controlled per-object fallback.
 
 ## `validate-plan`
 
@@ -82,7 +82,7 @@ Native tables/charts built into a content placeholder are **placeholder-linked**
 deckctl.py inplace STARTING_DECK.pptx --out WORK_DIR/deck.pptx [--template TEMPLATE.pptx] [--plan PLAN.json] --work WORK_DIR
 ```
 
-Conservative fixes on a deck that already uses the target template: restore explicit placeholder geometry drift, clamp shapes into the slide, remove empty placeholders, replace missing fonts with theme fonts, grow unreadably small text / shrink overflowing text along a ladder, expand non-placeholder textboxes if slide space allows, normalize title-size outliers across slides sharing a layout (>6 pt from the layout mode), fix squeezed native tables (grow row heights or shrink fonts down to a 10 pt floor), fix stretched non-placeholder pictures, attach notes from the plan, add missing slide numbers/footer. Logs every change in `build_report.json` and `change_log.jsonl`.
+Conservative fixes on a deck that already uses the target template: restore explicit placeholder geometry drift, clamp shapes into the slide, remove empty placeholders, replace missing fonts with theme fonts, grow unreadably small text / shrink overflowing text along a ladder, expand non-placeholder textboxes if slide space allows, normalize title-size outliers across slides sharing a layout (>8 pt from the layout mode, matching audit), fix squeezed native tables (grow row heights or shrink fonts down to a 10 pt floor), fix stretched non-placeholder pictures, attach notes from the plan, add missing slide numbers/footer. Logs every change in `build_report.json` and `change_log.jsonl`.
 
 ## `audit`
 
@@ -105,7 +105,7 @@ Detects a PPTX→PDF renderer (`office-renderer` probed with `--help`-derived fl
 
 PDF→PNG: `pdftoppm -png -r DPI` → `pdftocairo` → PyMuPDF; files normalized to `previews/slide-01.png …`.
 
-Writes `render_report.json/.md`: status (`ok` | `warn` | `fail` | `failed` | `unavailable`), renderer and attempts, page count and match, previews, PDF fonts (`pdffonts` with PyMuPDF/pypdf fallback) with embedded flags, theme-font match / substitution hint, CJK font check, images per page (`pdfimages` with PyMuPDF/pypdf fallback) vs deck pictures, per-slide text coverage (character multiset of alphanumerics+CJK), blank preview std, issues, and summary source fields (`pdf_valid`, `renderer`, `pages_text_method`, `fonts_source`, `images_source`).
+Writes `render_report.json/.md`: status (`ok` | `warn` | `fail` | `failed` | `unavailable`), renderer and attempts, page count and match, previews, PDF fonts (`pdffonts` with PyMuPDF/pypdf fallback) with embedded flags, `font_diagnostics` (Type3 list / non-embedded count), theme-font match / substitution hint, CJK font check, images per page (`pdfimages` with PyMuPDF/pypdf fallback) vs deck pictures, per-slide text coverage (character multiset of alphanumerics+CJK), blank preview std plus v1.3 `preview_ink_ratio`/`preview_bbox`/`preview_border_ink`, issues (`info`/`warn`/`fail`; `info` not counted in status), and summary source fields (`pdf_valid`, `renderer`, `pages_text_method`, `fonts_source`, `images_source`, `edge_clip_checked`, `infos`, `visual_checks`). `mock_preview: true` auto-detected for `mock_render.py` downgrades mock-only font/image notices to `info`; failed renderers report `failed` + `pdf_export_failed`.
 
 ## `finalize`
 
@@ -163,7 +163,7 @@ Runs extract-source (if needed) → inspect-template (uses `--template`, `case.j
 
 ### Global
 
-- `deckctl.py --version` → `pgdeck 1.2.0`.
+- `deckctl.py --version` → `pgdeck 1.3.0`.
 - `deckctl.py --quiet <cmd>` (or `PGDECK_QUIET=1`) suppresses non-essential stderr warnings; JSON summaries are still printed.
 - Fatal errors are JSON on stderr with `error_code` + `hint`; see `references/error-codes.md`. Unexpected exceptions also write `work/error_report.json` when a work dir is known.
 
@@ -222,6 +222,16 @@ Renderer discovery now also parses `environment/resources.yaml` (explicit path, 
 ### `verify-output --strict`
 
 `verify-output OUT --case case.json --strict` adds failures for unresolved contract placeholders, render status other than `ok`, missing PDF deliverable, missing previews and `output_manifest.json` mismatches/missing. Non-strict keeps these as warnings.
+
+## v1.3 additions
+
+- **Pipeline timings**: `pipeline` summary includes `timings_s` for `extract_s`, `template_s`, `build_s`, `audit_s`, `render_s`, `finalize_s` alongside total `elapsed_s`.
+- **Result summary**: `result.json` adds `executive_summary` (status, slide count, audit fail/warn, render status/pages, contract fields filled/unresolved, key limitations, headline), `primary_limitations`, and `status_rationale`; schema `pgdeck-result/1.3` (audit `/1.3`, render `/1.3`, source `/1.2`, starting deck `/1.2`).
+- **Contract extension inference**: placeholders naming a file type map even under novel keys (`<presentation.pptx>` → deck, `<audit.json>` → audit report, `<executive_summary>` → executive summary, `<list>` → list value); extra Chinese aliases (`执行摘要`, `主要限制`, `幻灯片文件`, `演示文件`).
+- **Render diagnostics**: `info` level for Type3/mock font and mock-image notices (`font_diagnostics` records Type3 fonts); `warn` for real non-embedded fonts, preview `blank_render`/`preview_content_near_edge`, text coverage/edge clipping; `fail` for invalid PDF/export/page-count/coverage below 0.65/real missing images/CJK missing. See `docs/renderer-compatibility.md`.
+- **Preview visual stats**: per-slide `preview_ink_ratio`, `preview_bbox`, `preview_border_ink`; `summary.visual_checks.preview_stats`.
+- **Selftest**: `selftest --full` = 33 checks (adds CJK kinsoku, Chinese numeral constraints, extension contract/executive summary, failed renderer status, preview statistics); `benchmark` adds one-fault ablation (`image_distorted`, `chart_data_mismatch`, `plan_is_draft`, `notes_missing`).
+- **New docs**: `docs/renderer-compatibility.md` (discovery, levels, real-renderer calibration), `docs/security-and-ci.md` (data handling, macro safety, CI).
 
 ### `selftest --full`
 

@@ -414,21 +414,27 @@ def _extract_pdf_assets(pdf: str, page_count: int | None, assets_dir: str, pages
 
 
 def _ocr_pdf_pages(pdf: str, page_count: int | None, max_pages: int = 8):
-    """OCR rasterised pages with tesseract when no text layer exists (best effort)."""
+    """OCR rasterised pages with tesseract when no text layer exists (best effort).
+
+    Returns {"pages": [str], "confidence": float|None, "low_confidence_pages": [int], "languages": [...]}.
+    """
     if not which("tesseract") or not which("pdftoppm"):
         return None
-    import tempfile
     tmp = make_temp_dir("pgdeck_ocr_")
     try:
         lang_arg = "eng+chi_sim"
+        avail_langs = []
         try:
             lr = run_cmd(["tesseract", "--list-langs"], timeout=30)
             avail = set((lr.get("stdout") or "").split() + (lr.get("stderr") or "").split())
+            avail_langs = sorted(a for a in avail if a.isalpha() and a != "osd")
             if "chi_sim" not in avail:
-                lang_arg = "eng" if "eng" in avail else (sorted(a for a in avail if a.isalpha() and a != "osd")[:1] or ["eng"])[0]
+                lang_arg = "eng" if "eng" in avail else (avail_langs[:1] or ["eng"])[0]
         except Exception:
             lang_arg = "eng"
         pages = []
+        confs = []
+        low_pages = []
         n = min(page_count or 1, max_pages)
         for p in range(1, n + 1):
             prefix = os.path.join(tmp, f"p{p:02d}")
@@ -437,9 +443,37 @@ def _ocr_pdf_pages(pdf: str, page_count: int | None, max_pages: int = 8):
             if not pngs:
                 pages.append("")
                 continue
-            r = run_cmd(["tesseract", os.path.join(tmp, pngs[0]), "stdout", "-l", lang_arg], timeout=120)
+            png = os.path.join(tmp, pngs[0])
+            r = run_cmd(["tesseract", png, "stdout", "-l", lang_arg], timeout=120)
             pages.append(r["stdout"] if r["returncode"] == 0 else "")
-        return pages
+            # confidence via TSV (mean over words with conf >= 0); failures are non-fatal
+            try:
+                rt = run_cmd(["tesseract", png, "stdout", "-l", lang_arg, "tsv"], timeout=120)
+                if rt["returncode"] == 0:
+                    vals = []
+                    for line in (rt.get("stdout") or "").splitlines()[1:]:
+                        cols = line.split("\t")
+                        if len(cols) >= 12 and cols[11].strip():
+                            try:
+                                c = float(cols[10])
+                                if c >= 0:
+                                    vals.append(c)
+                            except Exception:
+                                pass
+                    if vals:
+                        mean_c = sum(vals) / len(vals)
+                        confs.append(mean_c)
+                        if mean_c < 60:
+                            low_pages.append(p)
+            except Exception:
+                pass
+        return {
+            "pages": pages,
+            "confidence": round(sum(confs) / len(confs), 1) if confs else None,
+            "low_confidence_pages": low_pages,
+            "languages": [lang_arg],
+            "max_pages": n,
+        }
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -458,7 +492,24 @@ def _read_xlsx(path: str):
                     rows.append(vals)
                 if len(rows) >= 100:
                     break
-            out.append({"name": ws.title, "rows": rows})
+            sheets_rows = list(rows)
+            # openpyxl read_only may expose merged ranges; fill non-anchor cells from the top-left
+            # value so tables keep repeated labels instead of empty cells.
+            try:
+                if getattr(ws, "merged_cells", None) and not getattr(ws, "read_only", False):
+                    for rng in list(ws.merged_cells.ranges)[:200]:
+                        min_col, min_row, max_col, max_row = rng.min_col, rng.min_row, rng.max_col, rng.max_row
+                        v = ws.cell(min_row, min_col).value
+                        if v is None:
+                            continue
+                        for rr in range(min_row, min(max_row, min_row + 100)):
+                            for cc in range(min_col, min(max_col, min_col + 50)):
+                                if len(sheets_rows) > rr - 1 and len(sheets_rows[rr - 1]) >= cc:
+                                    if not str(sheets_rows[rr - 1][cc - 1]).strip():
+                                        sheets_rows[rr - 1][cc - 1] = str(v)
+            except Exception:
+                pass
+            out.append({"name": ws.title, "rows": sheets_rows})
         return out
     except Exception:
         pass
@@ -485,6 +536,8 @@ def _read_xlsx(path: str):
                         val = v.text if v is not None else ""
                         if c.get("t") == "s" and val and val.isdigit() and int(val) < len(shared):
                             val = shared[int(val)]
+                        elif c.get("t") == "inlineStr":
+                            val = "".join(t.text or "" for t in c.findall(".//m:t", ns))
                         vals.append(val or "")
                     if any(x.strip() for x in vals):
                         rows.append(vals)
@@ -516,7 +569,28 @@ def _read_docx(path: str) -> str:
             with zipfile.ZipFile(path) as z:
                 root = ooxml.etree.fromstring(z.read("word/document.xml"))
                 ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-                return "\n".join("".join(t.text or "" for t in p.findall(".//w:t", ns)) for p in root.findall(".//w:p", ns))
+                parts = []
+                body = root.find("w:body", ns)
+                if body is not None:
+                    for child in body:
+                        tag = child.tag.split("}")[-1]
+                        if tag == "p":
+                            txt = "".join(t.text or "" for t in child.findall(".//w:t", ns)).strip()
+                            if txt:
+                                pstyle = child.find("w:pPr/w:pStyle", ns)
+                                style = pstyle.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val", "") if pstyle is not None else ""
+                                parts.append(("## " if "Heading" in style or "heading" in style else "") + txt)
+                        elif tag == "tbl":
+                            parts.append("")
+                            for row in child.findall("w:tr", ns):
+                                cells = []
+                                for cell in row.findall("w:tc", ns):
+                                    cells.append(" ".join("".join(t.text or "" for t in p.findall(".//w:t", ns)) for p in cell.findall("w:p", ns)).strip())
+                                parts.append(" | ".join(cells))
+                            parts.append("")
+                if not parts:
+                    parts = ["".join(t.text or "" for t in p.findall(".//w:t", ns)) for p in root.findall(".//w:p", ns)]
+                return "\n".join(parts)
         except Exception as e:
             return f"[docx extraction failed: {e}]"
 
@@ -532,7 +606,7 @@ def extract_source(input_dir: str, out_dir: str, render_pages: bool = True) -> d
     ensure_dir(pages_dir)
 
     manifest: dict[str, Any] = {
-        "schema_version": "pgdeck-source/1.0",
+        "schema_version": "pgdeck-source/1.2",
         "extracted_at": now_iso(),
         "input_dir": os.path.abspath(input_dir),
         "files": [],
@@ -574,12 +648,20 @@ def extract_source(input_dir: str, out_dir: str, render_pages: bool = True) -> d
                 method = "pdftotext" if pages is not None and which("pdftotext") else ("fitz" if _pdf_pages_fitz(fp) is not None else "pypdf")
                 npages = _pdf_page_count(fp, pages) if pages is not None else _pdf_page_count(fp, None)
                 if not pages or sum(len(p.strip()) for p in pages) < 20:
-                    ocr_pages = _ocr_pdf_pages(fp, npages, max_pages=8) if render_pages else None
+                    ocr_res = _ocr_pdf_pages(fp, npages, max_pages=8) if render_pages else None
+                    ocr_pages = (ocr_res or {}).get("pages") if isinstance(ocr_res, dict) else ocr_res
                     if ocr_pages and any(p.strip() for p in ocr_pages):
                         pages = ocr_pages + [""] * max(0, (npages or len(ocr_pages)) - len(ocr_pages))
                         method = "ocr:tesseract"
-                        manifest.setdefault("ocr_pages", []).append({"source": rel, "pages": len(ocr_pages), "tool": "tesseract"})
+                        manifest.setdefault("ocr_pages", []).append({
+                            "source": rel, "pages": len(ocr_pages), "tool": "tesseract",
+                            "confidence": (ocr_res or {}).get("confidence") if isinstance(ocr_res, dict) else None,
+                            "low_confidence_pages": (ocr_res or {}).get("low_confidence_pages") if isinstance(ocr_res, dict) else [],
+                            "languages": (ocr_res or {}).get("languages") if isinstance(ocr_res, dict) else [],
+                        })
                         manifest["warnings"].append(f"PDF {rel}: no text layer; OCR used (tesseract) — verify OCR text before citing.")
+                        if isinstance(ocr_res, dict) and ocr_res.get("low_confidence_pages"):
+                            manifest["warnings"].append(f"PDF {rel}: OCR low confidence on page(s) {ocr_res['low_confidence_pages'][:8]}; verify numbers/text.")
                     else:
                         manifest["warnings"].append(f"PDF text extraction failed for {rel}; try OCR tool if scanned.")
                         if pages is None:
@@ -660,9 +742,21 @@ def extract_source(input_dir: str, out_dir: str, render_pages: bool = True) -> d
             if ext in (".csv", ".tsv"):
                 try:
                     import csv as _csv
+                    import io as _io
                     delim = "\t" if ext == ".tsv" else ","
-                    with open(fp, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
-                        rows = [[c.strip() for c in row] for row in _csv.reader(f, delimiter=delim)]
+                    raw_bytes = open(fp, "rb").read()
+                    text = None
+                    for enc in ("utf-8-sig", "gb18030", "big5", "latin-1"):
+                        try:
+                            cand = raw_bytes.decode(enc)
+                            if "\ufffd" not in cand:
+                                text = cand
+                                break
+                        except Exception:
+                            continue
+                    if text is None:
+                        text = raw_bytes.decode("utf-8", "replace")
+                    rows = [[c.strip() for c in row] for row in _csv.reader(_io.StringIO(text), delimiter=delim)]
                     rows = [r for r in rows if any(x for x in r)][:100]
                     preview = [" | ".join(r) for r in rows[:6]]
                     manifest.setdefault("tables_data", []).append({"path": fp, "rel": rel, "rows": rows, "preview": preview})
@@ -1021,6 +1115,40 @@ def extract_deck(deck_path: str, out_dir: str, render: bool = False) -> dict:
                     s["page_render"] = p
                     if i - 1 < len(plan_slides):
                         plan_slides[i - 1]["_page_render"] = p
+            # per-object crops of complex shapes from the rendered page (controlled fallback)
+            try:
+                from PIL import Image
+                sw_in = emu_to_in(sw) or 1.0
+                sh_in = emu_to_in(sh) or 1.0
+                for si, s in enumerate(slides_out, start=1):
+                    p = s.get("page_render")
+                    if not p or not os.path.exists(p):
+                        continue
+                    with Image.open(p) as im:
+                        W, H = im.size
+                        k = 0
+                        for shp in s.get("shapes", []):
+                            if not shp.get("complex"):
+                                continue
+                            k += 1
+                            x0 = max(0, int(shp.get("left_in", 0) / sw_in * W))
+                            y0 = max(0, int(shp.get("top_in", 0) / sh_in * H))
+                            x1 = min(W, int((shp.get("left_in", 0) + shp.get("width_in", 0)) / sw_in * W))
+                            y1 = min(H, int((shp.get("top_in", 0) + shp.get("height_in", 0)) / sh_in * H))
+                            if x1 - x0 < 8 or y1 - y0 < 8:
+                                continue
+                            fn = f"complex_s{si:02d}_{k}.png"
+                            fp = os.path.join(assets_dir, fn)
+                            im.crop((x0, y0, x1, y1)).save(fp)
+                            shp["fallback_image"] = fp
+                        # mirror onto complex_shapes list for easy consumption
+                        for c in s.get("complex_shapes", []):
+                            for shp in s.get("shapes", []):
+                                if shp.get("complex") == c.get("type") and shp.get("name") == c.get("name") and shp.get("fallback_image"):
+                                    c["fallback_image"] = shp["fallback_image"]
+                                    break
+            except Exception as e:
+                rendered["object_fallback_error"] = f"{type(e).__name__}: {e}"
         except Exception as e:
             rendered.update({"status": "error", "error": str(e)})
     else:
@@ -1028,18 +1156,21 @@ def extract_deck(deck_path: str, out_dir: str, render: bool = False) -> dict:
                             "(groups/SmartArt/OLE/custom geometry): PNG page renders give controlled image fallbacks.")
     complex_all = [{"slide": s["slide"], **c} for s in slides_out for c in s.get("complex_shapes", [])]
     deck_report = {
-        "schema_version": "pgdeck-starting-deck/1.1",
+        "schema_version": "pgdeck-starting-deck/1.2",
         "deck_path": deck_path,
         "sha256": sha256_file(deck_path),
         "slide_size_in": {"width": emu_to_in(sw), "height": emu_to_in(sh)},
         "slide_count": len(slides_out),
         "complex_shapes": complex_all,
         "complex_shape_count": len(complex_all),
+        "complex_fallbacks": [{"slide": c["slide"], "name": c.get("name"), "type": c.get("type"),
+                               "fallback_image": c.get("fallback_image")}
+                              for c in complex_all if c.get("fallback_image")],
         "rendered": rendered,
         "slides": slides_out,
     }
     plan = {
-        "schema_version": "1.0",
+        "schema_version": "1.2",
         "case_id": None,
         "meta": {
             "title": slides_out[0]["title"] if slides_out else "",
@@ -1072,6 +1203,9 @@ def extract_deck(deck_path: str, out_dir: str, render: bool = False) -> dict:
             md.append(f"- Tables: {len(s['tables'])}")
         if s.get("complex_shapes"):
             md.append(f"- Complex shapes: {[c['type'] + ':' + c['name'] for c in s['complex_shapes']]}")
+            fb = [c.get("name") for c in s["complex_shapes"] if c.get("fallback_image")]
+            if fb:
+                md.append(f"- Complex shape fallback crops: {fb}")
         if s.get("page_render"):
             md.append(f"- Page render: {s['page_render']}")
         if s["notes"]:

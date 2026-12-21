@@ -95,3 +95,13 @@ State: output directory, status (`success/partial/failed`), slide count, which t
 - [ ] `result.json.contract_fill.unresolved` empty; nested/Chinese/absolute contract paths copied; `output_manifest.json` exists and passes `verify-output --strict` (or every non-strict warning is listed in limitations).
 - [ ] Starting-deck tasks: `route`/pipeline `mode` is recorded (`inplace` only when layouts+size match); inplace report shows changes/no unresolved failures.
 - [ ] If OCR/vector fallback was used, it is named in limitations/uncertainty; no fabricated text/figures.
+
+## 7. v1.3 checks
+
+- [ ] `render_report.json` issue levels reviewed: `info` are diagnostics (Type3/mock fonts, mock image notes) and do not lower status; `warn`/`fail` are real review items. On a real renderer `mock_preview` must be `false`.
+- [ ] Preview stats present (`preview_ink_ratio`, `preview_bbox`, `preview_border_ink`; `summary.visual_checks.preview_stats`); no `blank_render`/`preview_content_near_edge` without review.
+- [ ] Starting deck with complex objects: `extract-deck --render` produced `complex_fallbacks`/`fallback_image` crops (or `inplace` preserved native objects); record limitation if neither is possible.
+- [ ] `result.json` has `executive_summary`, `primary_limitations`, `status_rationale`; `contract_fill.unresolved` empty; schema `pgdeck-result/1.3` (or documented older version).
+- [ ] Multi-figure slides record `geometry_source` (`picture_placeholder` or `content_rect`); `placeholder_fallback` only when fallback is real.
+- [ ] OCR results: check `ocr_pages` confidence/low-confidence pages and language packs; verify numbers before citing.
+- [ ] Pipeline `timings_s` reviewed when time is tight; benchmark ablation is explicitly labelled synthetic, not a platform score.

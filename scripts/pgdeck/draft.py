@@ -16,6 +16,30 @@ from .util import ensure_dir, read_json, write_json
 
 ENTITY_RE = re.compile(r"([A-Z][A-Za-z0-9\-]+(?:\s+[A-Z][A-Za-z0-9\-]+){0,4}(?:,\s*[A-Z][a-z]+)?)")
 
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+              "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _cn_to_int(text: str):
+    """Parse simple Chinese numerals up to 99 (八, 十二, 二十, 二十四). Returns None if not numeric."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    if "十" in s:
+        left, right = s.split("十", 1)
+        tens = _CN_DIGITS.get(left, 1) if left else 1
+        ones = _CN_DIGITS.get(right, 0) if right else 0
+        if left and left not in _CN_DIGITS:
+            return None
+        if right and right not in _CN_DIGITS:
+            return None
+        return tens * 10 + ones
+    if len(s) == 1 and s in _CN_DIGITS:
+        return _CN_DIGITS[s]
+    return None
+
 
 def parse_task_constraints(case: dict | None, task_text: str = "") -> dict:
     """Merge explicit case.json fields with constraints mentioned in task.md."""
@@ -64,21 +88,27 @@ def parse_task_constraints(case: dict | None, task_text: str = "") -> dict:
 
     t = task_text or ""
     if not out.get("slide_count_target"):
-        m = re.search(r"(?:固定|共|总计|总页数|slide\s*count|slides?|页数|pages?)[^\d\n]{0,12}(\d{1,2})\s*(?:页|p\b|slides?)", t, re.I)
+        m = re.search(r"(?:固定|共|总计|总页数|slide\s*count|slides?|页数|pages?)[^\d\n]{0,12}(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*(?:页|p\b|slides?)", t, re.I)
         if not m:
-            m = re.search(r"(\d{1,2})\s*(?:页|slides?)\s*(?:PPT|演示|汇报|固定|以内|左右)?", t, re.I)
+            m = re.search(r"(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*(?:页|slides?)\s*(?:PPT|演示|汇报|固定|以内|左右)?", t, re.I)
         if m:
-            n = int(m.group(1))
-            if 3 <= n <= 40:
+            n = _cn_to_int(m.group(1))
+            if n is not None and 3 <= n <= 40:
                 out["slide_count_target"] = n
                 out["sources"]["slide_count_target"] = "task.md"
     if not out.get("duration_min"):
-        m = re.search(r"(\d{1,2})\s*(?:分钟|min(?:ute)?s?)", t, re.I)
+        m = re.search(r"(\d{1,2}(?:\.\d)?|[一二两三四五六七八九十]{1,3})\s*(?:分钟|min(?:ute)?s?)", t, re.I)
         if m:
-            out["duration_min"] = float(m.group(1))
-            out["sources"]["duration_min"] = "task.md"
+            raw = m.group(1)
+            try:
+                val = float(raw)
+            except ValueError:
+                val = float(_cn_to_int(raw) or 0)
+            if val > 0:
+                out["duration_min"] = val
+                out["sources"]["duration_min"] = "task.md"
     if not out.get("audience"):
-        m = re.search(r"(?:受众|audience)\s*[:：]\s*([^\n,，;；]{2,40})", t, re.I)
+        m = re.search(r"(?:受众|audience)\s*[:：]\s*([^\n,，;；。.!?！？]{2,40})", t, re.I)
         if m:
             out["audience"] = m.group(1).strip()
             out["sources"]["audience"] = "task.md"
@@ -283,9 +313,24 @@ def draft_plan(input_dir: str, out_plan: str, work_dir: str, manifest: dict | No
     })
 
     def add_slide(kind, s_title, bullets=None, **extra):
+        ev = extra.get("evidence") or []
+        anchor = ""
+        try:
+            anchor = ev[0].get("anchor", "") if ev and isinstance(ev[0], dict) else ""
+        except Exception:
+            anchor = ""
+        notes_snip = ""
+        for b in (bullets or []):
+            t = b.get("text", b) if isinstance(b, dict) else str(b)
+            t = re.sub(r"\s+", " ", str(t)).strip()
+            if len(t) >= 24 and not re.match(r"(?i)^\s*(draft|todo|placeholder)", t):
+                notes_snip = t[:180]
+                break
+        notes_line = (f"口播草稿（源自 {anchor or 'source'}）：{notes_snip} 请核对原文后改为自然讲稿，并补足与上一页的衔接。"
+                      if notes_snip else "Draft notes: explain this slide's claim and how it follows from the previous slide. Replace with a verified spoken script.")
         slides.append({
             "id": f"S{len(slides)+1:02d}", "kind": kind, "title": s_title,
-            "bullets": bullets or [], "notes": "Draft notes: explain this slide's claim and how it follows from the previous slide. Replace with a verified spoken script.",
+            "bullets": bullets or [], "notes": notes_line,
             "evidence": extra.pop("evidence", []), "_draft": True, **extra,
         })
 
@@ -387,7 +432,7 @@ def draft_plan(input_dir: str, out_plan: str, work_dir: str, manifest: dict | No
         s["id"] = f"S{i:02d}"
 
     plan = {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "_draft": True,
         "_note": "Generated draft from extract-source; review every claim/number/quote against the source before presenting. Draft bullets are extracted lines or explicit placeholders.",
         "case_id": ctx.get("case_id") or (case or {}).get("case_id") or "case",
@@ -511,7 +556,7 @@ def autofix_plan(plan: dict, manifest: dict | None = None, template_report: dict
     if adjust_target and target is not None and slides and int(target) != len(slides):
         meta["slide_count_target"] = len(slides)
         fixes.append(f"meta.slide_count_target adjusted {target} -> {len(slides)}")
-    plan["schema_version"] = plan.get("schema_version") or "1.1"
+    plan["schema_version"] = plan.get("schema_version") or "1.2"
     return {"ok": True, "errors": errors, "warnings": warnings, "fixes": fixes, "fix_count": len(fixes)}
 
 

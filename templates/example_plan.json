@@ -2,7 +2,7 @@
   "_example": true,
   "_illustrative": true,
   "_note": "Illustrative skeleton only. Replace all titles, numbers, paths and anchors with actual case material. The figure path points to a placeholder image you must provide or remove.",
-  "schema_version": "1.0",
+  "schema_version": "1.2",
   "case_id": "example-000",
   "meta": {
     "title": "模板感知的学术幻灯片适配",

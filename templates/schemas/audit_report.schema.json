@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://example.local/pgdeck/audit_report.schema.json",
-  "title": "pgdeck audit_report.json v1.2",
+  "title": "pgdeck audit_report.json v1.3",
   "type": "object",
   "required": ["schema_version", "deck_path", "overall", "counts", "template_compliance", "evidence", "issues", "slides"],
   "properties": {

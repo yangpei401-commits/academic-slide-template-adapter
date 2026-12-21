@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://example.local/pgdeck/result.schema.json",
-  "title": "pgdeck result.json v1.2",
+  "title": "pgdeck result.json v1.3",
   "type": "object",
   "required": ["schema_version", "case_id", "status", "summary", "deliverables", "template_compliance", "evidence_verification", "render_check", "sources", "limitations"],
   "properties": {
@@ -9,6 +9,9 @@
     "case_id": {"type": "string", "minLength": 1},
     "status": {"type": "string", "enum": ["success", "partial", "failed"]},
     "summary": {"type": "string"},
+    "executive_summary": {"type": "object"},
+    "primary_limitations": {"type": "array", "items": {"type": "string"}},
+    "status_rationale": {"type": "object"},
     "slide_count": {"type": ["integer", "null"], "minimum": 1},
     "slide_count_target": {"type": ["integer", "null"]},
     "pptx": {"type": ["string", "null"]},

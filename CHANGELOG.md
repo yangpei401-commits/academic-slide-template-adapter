@@ -2,6 +2,26 @@
 
 All notable changes to `academic-slide-template-adapter` (pgdeck). Dates are local build dates; all results quoted here are from synthetic local self-tests, not benchmark scores.
 
+## [1.3.0] — 2026-12-21
+
+### Added
+- **Renderer diagnostics**: `render` issue levels now `info`/`warn`/`fail`; Type3/mock font notices and mock-only missing-image notices are `info` (not counted in status), real non-Type3 non-embedded fonts remain `warn`; `font_diagnostics` (Type3 list, non-embedded count) in `render_report.json`; failed renderer reporting verified by selftest (`failed` + `pdf_export_failed`).
+- **Preview visual statistics**: `preview_ink_ratio`, `preview_bbox`, `preview_border_ink` per slide; `blank_render` now also checks ink ratio; `preview_content_near_edge` warning for dark border bleed (skipped for full dark backgrounds); `summary.visual_checks` and `summary.infos`.
+- **Starting-deck complex-object fallback**: `extract-deck --render` crops per-object `assets/complex_sNN_k.png` images from rendered pages and records `fallback_image`, `complex_fallbacks` (`starting_deck/1.2`); Markdown summary lists them.
+- **Source extraction depth**: OCR returns mean confidence, low-confidence pages and actual language packs (`ocr_pages`); XLSX reader fills merged ranges where openpyxl exposes them and supports `inlineStr` in raw XML; DOCX raw-XML fallback preserves headings and tables; CSV/TSV encoding fallback UTF-8/GB18030/Big5/Latin-1.
+- **Typography/constraints**: CJK kinsoku in `textfit` (closing punctuation cannot start a line, opening punctuation cannot end one); Chinese numerals parsed for slide count and duration (`八页`, `五分钟`, `二十页`); audience regex excludes trailing punctuation; draft slide notes quote the first extracted sentence with the anchor when available.
+- **Layout inheritance**: multi-figure grids prefer picture-placeholder geometry (`geometry_source: picture_placeholder`) and only log `placeholder_fallback` when no usable picture placeholder exists.
+- **Output/contract**: extension-driven contract inference (`<presentation.pptx>`, `<audit.json>`, `<executive_summary>`, `<list>`), additional Chinese aliases; additive `result.executive_summary`, `primary_limitations`, `status_rationale`; schema versions `pgdeck-result/1.3`, `pgdeck-render/1.3`, `pgdeck-audit/1.3`, `pgdeck-source/1.2`; plan schema accepts 1.0–1.3; `pipeline` reports `timings_s`.
+- **Benchmark ablation**: one-fault-at-a-time checks (`image_distorted`, `chart_data_mismatch`, `plan_is_draft`, `notes_missing`) recorded in `benchmark.json/.md` (synthetic, not a platform score).
+- **Docs**: `docs/renderer-compatibility.md`, `docs/security-and-ci.md`; README/SKILL/SUBMISSION/design/references updated for 1.3; 48 files total.
+
+### Fixed
+- Title-size outlier threshold unified at 8 pt (`inplace` normalization and `audit.title_size_outliers`), removing spurious audit warnings on legitimate 44 vs 37 pt fit pairs while still catching injected outliers.
+- `draft.ENTITY_RE` regular expression closing parenthesis (latent import-time failure exposed by selftest).
+- Numeric normalization handles `.5` vs `0.5`, trailing zeros and Unicode minus/dash; quote normalization dehyphenates line breaks and soft hyphens.
+- Multi-figure grid no longer always logs a placeholder fallback when the layout supplies picture-placeholder geometry.
+- `selftest --full` now 33 checks.
+
 ## [1.2.0] — 2026-12-21
 
 ### Added

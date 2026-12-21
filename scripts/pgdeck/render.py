@@ -688,7 +688,7 @@ def render_deck(pptx_path: str, pdf_out: str, previews_dir: str, work_dir: str,
     slides_expected = _pptx_texts(pptx_path) if HAS_PPTX else []
     ok, rinfo, attempts = _try_renderer(pptx_path, pdf_out, work_dir, renderer_cmd, caps)
     report = {
-        "schema_version": "pgdeck-render/1.2",
+        "schema_version": "pgdeck-render/1.3",
         "mock_preview": bool(mock_preview),
         "rendered_at": now_iso(),
         "deck_path": os.path.abspath(pptx_path),
@@ -743,9 +743,21 @@ def render_deck(pptx_path: str, pdf_out: str, previews_dir: str, work_dir: str,
     if fonts is not None:
         non_emb = [f["name"] for f in fonts if not f["emb"]]
         report["non_embedded_fonts"] = non_emb
-        if non_emb:
+        report["font_diagnostics"] = {
+            "type3_fonts": [f["name"] for f in fonts if "type3" in str(f.get("type", "")).lower()],
+            "non_embedded_count": len(non_emb),
+            "checked": True,
+        }
+        # Type3 fonts (often produced by synthetic/mock renderers and some Office exports) are a
+        # diagnostic signal, not proof of a missing embedding in the original font. Keep real
+        # non-embedded TrueType/CID fonts as warnings; avoid self-inflicted strict failures on mock PDFs.
+        type3_only = bool(non_emb) and all("type3" in str(f.get("type", "")).lower() for f in fonts if not f["emb"])
+        if non_emb and not (type3_only or mock_preview):
             report["issues"].append({"level": "warn", "code": "pdf_fonts_not_embedded",
                                      "message": f"Non-embedded PDF fonts: {non_emb[:6]}"})
+        elif non_emb:
+            report["issues"].append({"level": "info", "code": "pdf_fonts_diagnostic",
+                                     "message": f"Type3/mock-preview fonts reported as non-embedded (diagnostic only): {non_emb[:6]}"})
         # theme fonts present?
         tpl = ooxml.inspect_template(pptx_path)
         theme = tpl.get("theme") or {}
@@ -760,8 +772,9 @@ def render_deck(pptx_path: str, pdf_out: str, previews_dir: str, work_dir: str,
         report["theme_fonts"] = tnames
         report["theme_fonts_not_matched_in_pdf"] = missing_theme
         if missing_theme:
-            report["issues"].append({"level": "warn", "code": "font_substitution_suspected",
-                                     "message": f"Theme font(s) not seen in PDF font list (substitution possible): {missing_theme[:4]}"})
+            report["issues"].append({"level": ("info" if mock_preview else "warn"), "code": "font_substitution_suspected",
+                                     "message": f"Theme font(s) not seen in PDF font list (substitution possible): {missing_theme[:4]}"
+                                                + (" [mock preview uses stand-in fonts]" if mock_preview else "")})
         # CJK text present but no CJK font rendered?
         has_cjk = any(re.search(r"[\u4e00-\u9fff]", s["text"]) for s in slides_expected)
         if has_cjk:
@@ -813,21 +826,47 @@ def render_deck(pptx_path: str, pdf_out: str, previews_dir: str, work_dir: str,
                                      "message": f"Slide {i+1}: {len(edge_by_page[i + 1])} text line(s) touch the PDF page edge (possible clipping)",
                                      "slide": i + 1})
         if imgs is not None and s["pictures"] > imgs.get(i + 1, 0):
-            report["issues"].append({"level": ("warn" if mock_preview else "fail"), "code": "pdf_image_missing",
+            report["issues"].append({"level": ("info" if mock_preview else "fail"), "code": "pdf_image_missing",
                                      "message": f"Slide {i+1}: deck has {s['pictures']} picture(s) but PDF page lists {imgs.get(i + 1, 0)} image(s)"
-                                                + (" [mock preview renders text only]" if mock_preview else ""),
+                                                + (" [mock preview renders text only; diagnostic]" if mock_preview else ""),
                                      "slide": i + 1})
-        # blank preview check
+        # preview statistics: blank, ink coverage, content bounding box and border ink
         pfile = os.path.join(previews_dir, f"slide-{i+1:02d}.png")
         if os.path.exists(pfile):
             try:
                 from PIL import Image, ImageStat
                 with Image.open(pfile) as im:
-                    stat = ImageStat.Stat(im.convert("L"))
+                    g = im.convert("L")
+                    stat = ImageStat.Stat(g)
                     srec["preview_std"] = round(stat.stddev[0], 2)
-                    if stat.stddev[0] < 2.0:
+                    w_px, h_px = g.size
+                    # downsample large previews for fast bbox/ink statistics
+                    scale = min(1.0, 900.0 / max(1, max(w_px, h_px)))
+                    if scale < 1.0:
+                        g_small = g.resize((max(1, int(w_px * scale)), max(1, int(h_px * scale))))
+                    else:
+                        g_small = g
+                    import numpy as _np
+                    arr = _np.asarray(g_small)
+                    ink = arr < 245
+                    ink_ratio = float(ink.mean()) if arr.size else 0.0
+                    ys, xs = _np.where(ink)
+                    if xs.size:
+                        bbox = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+                        srec["preview_bbox"] = bbox
+                        # border ink fraction (2 px strip), skipped for dark/full-bleed backgrounds
+                        b = 2
+                        border = _np.concatenate([ink[:b, :].ravel(), ink[-b:, :].ravel(), ink[:, :b].ravel(), ink[:, -b:].ravel()])
+                        border_ratio = float(border.mean()) if border.size else 0.0
+                        srec["preview_border_ink"] = round(border_ratio, 4)
+                        if border_ratio > 0.15 and ink_ratio < 0.80:
+                            report["issues"].append({"level": "warn", "code": "preview_content_near_edge",
+                                                     "message": f"Slide {i+1}: dark pixels touch the preview border (possible clipping/bleed)",
+                                                     "slide": i + 1})
+                    srec["preview_ink_ratio"] = round(ink_ratio, 4)
+                    if stat.stddev[0] < 2.0 or ink_ratio < 0.0005:
                         report["issues"].append({"level": "warn", "code": "blank_render",
-                                                 "message": f"Slide {i+1}: preview looks blank (std={stat.stddev[0]:.2f})", "slide": i + 1})
+                                                 "message": f"Slide {i+1}: preview looks blank (std={stat.stddev[0]:.2f}, ink={ink_ratio:.4f})", "slide": i + 1})
             except Exception:
                 pass
         report["slides"].append(srec)
@@ -840,6 +879,9 @@ def render_deck(pptx_path: str, pdf_out: str, previews_dir: str, work_dir: str,
         "status": report["status"], "pages": npages, "page_count_match": report["page_count_match"],
         "min_text_coverage": min(covs) if covs else None, "mean_text_coverage": round(sum(covs) / len(covs), 4) if covs else None,
         "preview_count": png["count"], "fails": sum(1 for x in levels if x == "fail"), "warns": sum(1 for x in levels if x == "warn"),
+        "infos": sum(1 for x in levels if x == "info"),
+        "visual_checks": {"preview_stats": bool(report.get("slides") and any("preview_ink_ratio" in s for s in report["slides"])),
+                          "edge_clip_checked": report.get("edge_clip_checked", False)},
         "pdf_valid": True, "renderer": (rinfo or {}).get("tool"),
         "pages_text_method": ("pdftotext" if which("pdftotext") else ("pymupdf" if pages is not None else None)),
         "fonts_source": ("poppler" if which("pdffonts") else ("pymupdf/pypdf" if fonts is not None else None)),

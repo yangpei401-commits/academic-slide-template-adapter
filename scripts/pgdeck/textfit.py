@@ -312,8 +312,18 @@ def measure_text(text: str, size_pt: float, latin_path=None, ea_path=None, bold=
     return total
 
 
+# Basic CJK kinsoku sets: closing punctuation may not start a line; opening punctuation may not end one.
+_CJK_NO_START = "，。、；：！？）》」』】〕〉…—％‰℃,.;:!?%)]}"
+_CJK_NO_END = "（《「『【〔〈“‘([{"
+
+
 def _tokenize(text: str):
-    """Breakable tokens: each CJK char alone; Latin words with trailing spaces; punctuation attached."""
+    """Breakable tokens: CJK chars with basic kinsoku binding; Latin words with trailing spaces.
+
+    Closing CJK punctuation is attached to the preceding token and opening punctuation to the
+    following character, so wrap_text does not place punctuation at the start/end of a line.
+    Latin words keep hyphens/slashes inside the token (hard-broken only if wider than the box).
+    """
     tokens = []
     i = 0
     n = len(text)
@@ -323,8 +333,15 @@ def _tokenize(text: str):
             tokens.append("\n")
             i += 1
         elif is_cjk(ch):
-            tokens.append(ch)
-            i += 1
+            if ch in _CJK_NO_START and tokens and tokens[-1] != "\n":
+                tokens[-1] += ch
+                i += 1
+            elif ch in _CJK_NO_END and i + 1 < n and text[i + 1] != "\n":
+                tokens.append(ch + text[i + 1])
+                i += 2
+            else:
+                tokens.append(ch)
+                i += 1
         elif ch.isspace():
             j = i
             while j < n and text[j].isspace() and text[j] != "\n":

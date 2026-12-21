@@ -6,7 +6,7 @@ The plan is the only hand-authored input to `build`. It is a JSON object; paths 
 
 | Field | Type | Meaning |
 |---|---|---|
-| `schema_version` | string | `"1.0"` |
+| `schema_version` | string | `"1.2"` (1.0–1.3 accepted; newer fields additive) |
 | `case_id` | string | Copy from `case.json` (used by `result.json`) |
 | `meta` | object | Deck-wide metadata (see below) |
 | `slides` | array | Ordered slide plans (one entry per slide) |
@@ -158,5 +158,6 @@ Exit code 1 on errors. `--out DIR` writes `plan_validation.json`; `--json` print
 - **Asset formats**: `path` may point to PNG/JPG/WebP/TIFF/BMP/SVG/EMF/WMF/PDF. Raster modes/sizes are normalised to RGB PNG; vector files require a converter (cairosvg/inkscape/LibreOffice/ImageMagick) or the figure is skipped with `figure_skipped` warning. Plan validation checks existence of the path (relative to the plan file).
 - **Draft plans**: `draft-plan` emits all standard fields plus `_draft: true`, derived `meta` fields and `evidence` anchors from captions/pages. Remove `_draft` after reviewing; the audit warns `plan_is_draft` until then.
 - **Content quality**: the audit also warns on missing cover/conclusion, long titles, >6 bullet points, >220-char bullets, short/draft notes, language mismatch and dense/sparse timing. These are quality hints, not source-verification failures.
-- **Schema**: `templates/deck_plan.schema.json` now documents `figures`, `figure_grid`, `figures_layout`; `schema_version` remains `"1.0"` for backward compatibility.
+- **Schema**: `templates/deck_plan.schema.json` documents `figures`, `figure_grid`, `figures_layout`; v1.3 schema accepts `schema_version` 1.0–1.3 (draft/extract emit `"1.2"`) and keeps `additionalProperties: true` for forward compatibility.
 - **Draft/autofix**: `plan-autofix` never invents claims/numbers; it fills mechanical fields, optionally adjusts `slide_count_target`, and writes `fixes` in its output. `--write` overwrites the input plan only when `--out` is absent.
+- **v1.3 draft/constraint notes**: `parse_task_constraints` parses Chinese numerals (`八页`, `五分钟`, `二十页`) and trims trailing punctuation from audience; draft slide notes quote the first extracted sentence with its anchor when available; `draft-plan`/extract skeleton emit `schema_version: "1.2"`. Multi-figure grids prefer picture-placeholder geometry (`geometry_source: picture_placeholder`) and fall back to the content rectangle only when none is usable.

@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://example.local/pgdeck/render_report.schema.json",
-  "title": "pgdeck render_report.json v1.2",
+  "title": "pgdeck render_report.json v1.3",
   "type": "object",
   "required": ["schema_version", "deck_path", "pdf_path", "status", "issues", "slides"],
   "properties": {
@@ -16,11 +16,14 @@
     "renderer": {"type": ["object", "null"]},
     "fonts": {"type": ["array", "object", "null"]},
     "non_embedded_fonts": {"type": "array", "items": {"type": "string"}},
+    "font_diagnostics": {"type": ["object", "null"]},
     "theme_fonts_not_matched_in_pdf": {"type": "array", "items": {"type": "string"}},
+    "edge_clip_checked": {"type": "boolean"},
     "images_per_page": {"type": ["object", "null"]},
     "previews": {"type": "object"},
     "summary": {"type": "object"},
-    "issues": {"type": "array", "items": {"type": "object", "required": ["level", "code", "message"]}},
+    "issues": {"type": "array", "items": {"type": "object", "required": ["level", "code", "message"],
+                                           "properties": {"level": {"enum": ["info", "warn", "fail"]}}}},
     "slides": {"type": "array", "items": {"type": "object"}}
   },
   "additionalProperties": true

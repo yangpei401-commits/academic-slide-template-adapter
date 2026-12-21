@@ -182,7 +182,11 @@ def _shape_insets(shape, ph_info):
 
 
 def _norm_num(tok: str):
-    t = tok.strip().replace(",", "")
+    t = tok.strip().replace(",", "").replace("−", "-").replace("–", "-").replace("—", "-")
+    if t.startswith("."):
+        t = "0" + t
+    elif t.startswith("-.") or t.startswith("+."):
+        t = t[0] + "0" + t[1:]
     if t.endswith("%"):
         return t
     return t
@@ -221,8 +225,11 @@ def _xfrm_of(el):
 def _quote_norm(s: str) -> str:
     import unicodedata
     t = unicodedata.normalize("NFKC", str(s or "")).lower()
+    # dehyphenate line-break/soft hyphenation before stripping punctuation
+    t = t.replace("\u00ad", "")
+    t = re.sub(r"(?<=\w)[-‐‑‒–—]\s*\n\s*(?=\w)", "", t)
     t = re.sub(r"[\s\u00a0\u200b\u3000]+", "", t)
-    t = re.sub(r"[\"'“”‘’`´\-–—_,.;:!?()\[\]{}<>/\\|、。，；：！？（）【】《》「」『』…·]", "", t)
+    t = re.sub(r"[\"'“”‘’`´\-–—_,.;:!?()\[\]{}<>/\\|、。，；：！？（）【】《》「」『』〔〕…·~～]", "", t)
     return t
 
 
@@ -883,6 +890,12 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
 
             def _num_in(nt, nums_set, norm_text, raw_text):
                 variants = {nt, nt.lstrip("+-"), nt.rstrip("%"), nt.lstrip("+-").rstrip("%")}
+                # 0.5 vs .5 and 1.50 vs 1.5 (common PDF/table formatting differences)
+                if re.match(r"^[+-]?0\.\d+", nt):
+                    variants.add(nt.replace("0.", ".", 1))
+                if re.match(r"^[+-]?\d+\.\d+%?$", nt):
+                    stripped = nt.rstrip("%").rstrip("0").rstrip(".")
+                    variants.add(stripped + ("%" if nt.endswith("%") else ""))
                 if nt in nums_set or any(v and v in nums_set for v in variants):
                     return True
                 # percent sign may be separated in source PDFs ("12 %") or footnote markers
@@ -1122,7 +1135,7 @@ def audit_deck(pptx_path: str, template_path: str | None = None, plan_path: str 
         "title_sizes_pt": title_sizes,
     }
     report = {
-        "schema_version": "pgdeck-audit/1.2",
+        "schema_version": "pgdeck-audit/1.3",
         "deck_path": os.path.abspath(pptx_path),
         "overall": overall,
         "counts": {"fail": len(fails), "warn": len(warns), "issues": len(all_issues), "by_code": by_code},

@@ -496,11 +496,31 @@ def finalize(case_path: str | None, plan_path: str | None, pptx_path: str, pdf_p
         sources.append({"type": "output_deck", "sha256": build.get("out_sha256")})
 
     summary_text = f"{slide_count or '?'} slides; status={status}; audit_fails={audit_fails}; audit_warns={audit_warns}; render={r_status}"
+    exec_summary = {
+        "status": status,
+        "slide_count": slide_count,
+        "slide_count_target": meta.get("slide_count_target"),
+        "audit_fails": audit_fails,
+        "audit_warns": audit_warns,
+        "render_status": r_status,
+        "render_pages": (render or {}).get("pages"),
+        "contract_fields_filled": None,
+        "key_limitations": limitations[:6],
+        "headline": summary_text,
+    }
     std = {
-        "schema_version": "pgdeck-result/1.1",
+        "schema_version": "pgdeck-result/1.3",
         "case_id": case_id,
         "status": status,
         "summary": summary_text,
+        "executive_summary": exec_summary,
+        "primary_limitations": limitations[:8],
+        "status_rationale": {
+            "audit_fails": audit_fails, "audit_warns": audit_warns,
+            "render_status": r_status, "render_pages": (render or {}).get("pages"),
+            "page_count_match": page_match, "preview_count": (render or {}).get("previews", {}).get("count") if isinstance(render, dict) else None,
+            "rule": "success = deck opens + audit 0 fail + render ok/warn (no fail); partial = usable deck but audit/render failures, unavailable renderer, missing reports, or render warnings requiring review; failed = deck cannot be opened",
+        },
         "slide_count": slide_count,
         "slide_count_target": meta.get("slide_count_target"),
         "pptx": deliverables.get("pptx"),
@@ -565,8 +585,11 @@ def finalize(case_path: str | None, plan_path: str | None, pptx_path: str, pdf_p
         "template": std["template"], "audit": std["audit"],
         # Chinese aliases
         "主结果": std["main_result"], "结果": std["main_result"], "最终结果": std["main_result"],
+        "执行摘要": std["executive_summary"], "结果摘要": std["executive_summary"], "摘要对象": std["executive_summary"],
+        "主要限制": std["primary_limitations"], "关键限制": std["primary_limitations"],
         "交付物": deliverables, "产物": deliverables, "文件清单": deliverables, "输出文件": deliverables,
         "演示文稿": deliverables.get("pptx"), "幻灯片": deliverables.get("pptx"), "ppt": deliverables.get("pptx"),
+        "幻灯片文件": deliverables.get("pptx"), "演示文件": deliverables.get("pptx"),
         "证据": std["evidence_verification"], "证据映射": deliverables.get("page_evidence_map"),
         "讲稿": deliverables.get("speaker_notes"), "演讲者备注": deliverables.get("speaker_notes"), "备注": deliverables.get("speaker_notes"),
         "模板报告": deliverables.get("template_report"), "审计报告": deliverables.get("audit_report"),
@@ -590,6 +613,28 @@ def finalize(case_path: str | None, plan_path: str | None, pptx_path: str, pdf_p
         lk2 = (lk or "")
         joined = raw + " " + lk2
         ph = (placeholder or "").lower()
+        # Extension-first inference: when a placeholder names a file type, map it even if the key is novel.
+        if ".pptx" in ph or ".ppt" in ph:
+            return deliverables.get("pptx")
+        if ".pdf" in ph:
+            return deliverables.get("pdf")
+        if ".md" in ph and ("speaker" in ph or "note" in ph or "讲稿" in joined or "备注" in joined):
+            return deliverables.get("speaker_notes")
+        if ".json" in ph:
+            if "audit" in ph or "审计" in joined:
+                return deliverables.get("audit_report")
+            if "render" in ph or "渲染" in joined:
+                return deliverables.get("render_report")
+            if "template" in ph or "模板" in joined:
+                return deliverables.get("template_report")
+            if "evidence" in ph or "证据" in joined:
+                return deliverables.get("page_evidence_map")
+        if ".png" in ph or "preview" in ph:
+            return std["previews"]
+        if "executive" in lk2 or "结果摘要" in joined or "执行摘要" in joined:
+            return std["executive_summary"]
+        if "primary_limitation" in lk2 or "主要限制" in joined or "关键限制" in joined:
+            return std["primary_limitations"]
         wants_path = any(w in ph for w in ("path", "/", ".json", ".pptx", ".pdf", "file", "路径", "文件")) or (
             "path" in lk2 or "file" in lk2 or "路径" in joined or "文件" in joined or "链接" in joined)
         if "slide" in lk2 and "target" in lk2 or "目标页数" in joined:
@@ -707,6 +752,8 @@ def finalize(case_path: str | None, plan_path: str | None, pptx_path: str, pdf_p
         "filled_paths": filled_unique[:80],
         "unresolved": unresolved,
     }
+    exec_summary["contract_fields_filled"] = len(filled_unique)
+    exec_summary["contract_unresolved"] = len(unresolved)
 
     # ---------- honor file paths specified by output_contract ----------
     contract_map = []

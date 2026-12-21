@@ -1,4 +1,4 @@
-# pgdeck design notes (v1.2.0)
+# pgdeck design notes (v1.3.0)
 
 ## Goal and boundary
 
@@ -16,9 +16,9 @@ pgdeck is a deterministic toolkit for one narrow problem: turning provided resea
 | `pgdeck.textfit` | Font discovery, width/height estimation with Pillow/fontTools and heuristic fallback, fit ladder, glyph coverage | fit estimates |
 | `pgdeck.build` | Template-faithful build and conservative in-place repair; placeholder linkage; tables/charts; footer/notes; asset normalization | `deck.pptx`, `build_report.json` |
 | `pgdeck.audit` | Independent checks: template compliance, overflow, overlap, captions, images, notes, evidence/numbers, chart data, content quality | `audit_report.json/.md` |
-| `pgdeck.render` | Renderer discovery (CLI, resources.yaml, env), PDF export, PDF→PNG, render verification | `deck.pdf`, `previews/`, `render_report.json` |
-| `pgdeck.finalize` | Output package: contract-preserving `result.json`, evidence map, speaker notes, logs, manifest, verification | `result.json`, `output_manifest.json`, reports |
-| `pgdeck.draft` | Conservative `draft-plan` / `plan-autofix` / `template-lint` helpers | draft plan, lint report |
+| `pgdeck.render` | Renderer discovery (CLI, resources.yaml, env), PDF export, PDF→PNG, render verification, visual preview statistics, diagnostic levels | `deck.pdf`, `previews/`, `render_report.json` |
+| `pgdeck.finalize` | Output package: contract-preserving `result.json`, extension-driven contract inference, evidence map, speaker notes, logs, manifest, verification | `result.json`, `output_manifest.json`, reports |
+| `pgdeck.draft` | Conservative `draft-plan` / `plan-autofix` / `template-lint`; Chinese numeral constraints | draft plan, lint report |
 | `pgdeck.bench` | Explicitly synthetic baseline-vs-pgdeck comparison | `benchmark.json/.md` |
 | `pgdeck.selftest` | Synthetic end-to-end and extended (`--full`) checks | `selftest_report.json/.md` |
 
@@ -32,7 +32,10 @@ pgdeck is a deterministic toolkit for one narrow problem: turning provided resea
 6. **Starting decks are routed, not guessed.** `route` compares the starting deck's slide layouts and slide size with the target template. Only when every slide already uses a target-template layout and sizes match does `pipeline --mode auto` run `inplace`; otherwise it requires a plan and rebuilds.
 7. **Sandbox-safe scratch dirs.** `make_temp_dir` creates directories with normal permissions; this avoids `tempfile.mkdtemp` ACL issues observed under Windows sandboxed runs.
 8. **Synthetic evidence only in self-tests.** `selftest`, `benchmark` and their reports explicitly mark data as synthetic; no platform score is produced or claimed by these tools.
+9. **Diagnostics are not failures.** `render` separates `info` diagnostics (Type3/mock font notices, mock-only missing images) from `warn` (real review items) and `fail` (invalid render); only fail/warn affect `render.status` and `verify-output --strict`. This avoids synthetic self-tests failing strict verification while keeping real problems visible (`docs/renderer-compatibility.md`).
+10. **Measure and report, do not hide fallback.** Multi-figure grids prefer the layout's picture-placeholder geometry (`geometry_source: picture_placeholder`), record `content_rect` fallback when absent; complex starting-deck objects get per-object page crops (`complex_fallbacks`) when rendered; every fallback still has a code and reason.
+11. **Extraction keeps provenance.** OCR records mean word confidence and low-confidence pages; Chinese numeral constraints and contract extension inference are explicit heuristics with recorded sources/rules; no scientific numbers are synthesized.
 
 ## Efficiency
 
-The pipeline is designed for the evaluation budget (about 64 model requests, 900 s, 16k tokens per response): one command runs extract/inspect/build/audit/render/finalize; the plan can be drafted and autofixed mechanically; source extraction limits PDF pages (24 for renders, 8 for OCR in v1.2); reports are compact JSON; `--quick` skips render assertions in self-test; `--quiet` suppresses non-essential warnings. On the local synthetic benchmark (see `benchmark.md` in a fresh run), pgdeck takes a fraction of a second longer to build six slides than a naive python-pptx baseline, but removes 9 audit failures (including placeholder inheritance, image distortion and table/chart linkage), raises placeholder-linked slide coverage from 0% to 100%, and reduces pages with audit issues from 6 to 4; remaining warnings are content-quality hints on synthetic text.
+The pipeline is designed for the evaluation budget (about 64 model requests, 900 s, 16k tokens per response): one command runs extract/inspect/build/audit/render/finalize; the plan can be drafted and autofixed mechanically; source extraction limits PDF pages (24 for renders, 8 for OCR); reports are compact JSON; `--quick` skips render assertions in self-test; `--quiet` suppresses non-essential warnings; `pipeline` reports per-stage `timings_s` (extract/template/build/audit/render/finalize). On the local synthetic benchmark (see `benchmark.md` in a fresh run), pgdeck takes a fraction of a second longer to build six slides than a naive python-pptx baseline, but removes 9 audit failures (including placeholder inheritance, image distortion and table/chart linkage), raises placeholder-linked slide coverage from 0% to 100%, and reduces pages with audit issues from 6 to 4; remaining warnings are content-quality hints on synthetic text. The v1.3 benchmark also runs one-fault-at-a-time ablation checks (`image_distorted`, `chart_data_mismatch`, `plan_is_draft`, `notes_missing`) and records whether each check fires; results are synthetic, not a platform score.

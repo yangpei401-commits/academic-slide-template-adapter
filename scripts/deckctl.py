@@ -477,6 +477,7 @@ def cmd_pipeline(a):
     """One-shot: extract (if needed) -> inspect template -> build/inplace -> audit -> render -> finalize -> verify."""
     from pgdeck import audit, build, extract, finalize, ooxml, render as rnd, draft as draft_mod, plan as plan_mod
     t0 = time.time()
+    timings = {}
     work = ensure_dir(a.work_dir)
     out = ensure_dir(a.out_dir)
     input_dir = a.input_dir
@@ -486,6 +487,7 @@ def cmd_pipeline(a):
         man = extract.extract_source(input_dir, os.path.join(work, "source"))
     else:
         man = read_json(src_manifest_path) or {}
+    timings["extract_s"] = round(time.time() - t0, 3)
     template = a.template
     case_obj = read_json(case_path) if os.path.exists(case_path) else None
     if not template and case_obj:
@@ -521,6 +523,7 @@ def cmd_pipeline(a):
                 "slide_size": tpl_rep.get("slide_size"), "layout_count": tpl_rep.get("layout_count"),
                 "layouts": [{"name": l.get("name"), "type": l.get("type"), "placeholders": l.get("placeholders")} for l in tpl_rep.get("layouts", [])]})
     write_json(os.path.join(work, "template_lint.json"), draft_mod.template_lint(tpl_rep))
+    timings["template_s"] = round(time.time() - t0 - timings.get("extract_s", 0), 3)
     route = _route_decision(input_dir, template, case_path if os.path.exists(case_path) else None, man)
     mode = a.mode
     if mode == "auto":
@@ -542,14 +545,19 @@ def cmd_pipeline(a):
         if not os.path.exists(plan):
             die(f"Plan not found: {plan}. Run `init`/`draft-plan`, write the content plan, or pass --draft-plan.", 2)
         b_rep = build.build_deck(plan, template, pptx, work)
+    timings["build_s"] = round(time.time() - t0 - timings.get("extract_s", 0) - timings.get("template_s", 0), 3)
     audit_plan = plan if os.path.exists(plan) else None
     a_rep = audit.audit_deck(pptx, template, audit_plan, src_manifest_path if os.path.exists(src_manifest_path) else None, work)
+    timings["audit_s"] = round(time.time() - t0 - sum(v for k, v in timings.items() if k != "template_s") - timings.get("template_s", 0), 3)
     pdf = os.path.join(work, "deck.pdf")
     previews = os.path.join(work, "previews")
     r_rep = rnd.render_deck(pptx, pdf, previews, work, renderer_cmd=a.renderer_cmd, dpi=a.dpi,
                             resources_yaml=a.resources_yaml)
+    timings["render_s"] = round(time.time() - t0 - timings.get("extract_s", 0) - timings.get("template_s", 0)
+                               - timings.get("build_s", 0) - timings.get("audit_s", 0), 3)
     res = finalize.finalize(case_path if os.path.exists(case_path) else None, audit_plan, pptx,
                             pdf if os.path.exists(pdf) else None, previews, work, out)
+    timings["finalize_s"] = round(time.time() - t0 - sum(v for k, v in timings.items()), 3)
     ver = finalize.verify_output(out, case_path if os.path.exists(case_path) else None, strict=False)
     summary = {
         "ok": bool(ver["ok"]) and res.get("status") != "failed",
@@ -561,6 +569,7 @@ def cmd_pipeline(a):
         "contract_unresolved": ((res.get("contract_fill") or {}).get("unresolved") or [])[:8],
         "limitations": res.get("limitations"), "out_dir": os.path.abspath(out),
         "elapsed_s": round(time.time() - t0, 2),
+        "timings_s": timings,
     }
     print_json(summary)
     _log(work, "pipeline", {"input": input_dir, "template": template, "plan": plan, "out": out, "mode": mode},

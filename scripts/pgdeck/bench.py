@@ -182,6 +182,56 @@ def run_benchmark(work_dir: str, quick: bool = False) -> dict:
 
     base_m = metrics(None, base_audit, base_render, base_build_s, base_pptx)
     pg_m = metrics(pg_brep, pg_audit, pg_render, pg_build_s, pg_pptx)
+    # Small ablation matrix: inject one fault at a time and verify the corresponding audit check fires.
+    ablation = []
+    try:
+        import copy as _copy
+        from pptx import Presentation
+        bad_pptx = os.path.join(wdir, "ablation_stretched.pptx")
+        aprs = Presentation(pg_pptx)
+        for sl in aprs.slides:
+            done = False
+            for sh in sl.shapes:
+                if hasattr(sh, "image") and sh.width:
+                    sh.width = int(sh.width * 1.35)
+                    done = True
+                    break
+            if done:
+                break
+        aprs.save(bad_pptx)
+        a1 = audit.audit_deck(bad_pptx, template, plan_path, src_manifest, wdir)
+        ablation.append({"check": "image_distorted", "detected": any(i["code"] == "image_distorted" for i in a1.get("issues", []))})
+    except Exception as e:
+        ablation.append({"check": "image_distorted", "detected": False, "note": str(e)})
+    try:
+        from .util import write_json as _wj
+        cplan = _copy.deepcopy(plan)
+        for sl in cplan.get("slides", []):
+            if isinstance(sl.get("chart"), dict) and sl["chart"].get("series"):
+                sl["chart"]["series"][0]["values"] = [991, 992, 993, 994]
+        cpp = os.path.join(wdir, "ablation_chart_plan.json")
+        _wj(cpp, cplan)
+        a2 = audit.audit_deck(pg_pptx, template, cpp, src_manifest, wdir)
+        ablation.append({"check": "chart_data_mismatch", "detected": any(i["code"] == "chart_data_mismatch" for i in a2.get("issues", []))})
+        dplan = _copy.deepcopy(plan)
+        dplan["_draft"] = True
+        dpp = os.path.join(wdir, "ablation_draft_plan.json")
+        _wj(dpp, dplan)
+        a3 = audit.audit_deck(pg_pptx, template, dpp, src_manifest, wdir)
+        ablation.append({"check": "plan_is_draft", "detected": any(i["code"] == "plan_is_draft" for i in a3.get("issues", []))})
+        npptx = os.path.join(wdir, "ablation_no_notes.pptx")
+        nprs = Presentation(pg_pptx)
+        for sl in nprs.slides:
+            try:
+                if sl.has_notes_slide:
+                    sl.notes_slide.notes_text_frame.text = ""
+            except Exception:
+                pass
+        nprs.save(npptx)
+        a4 = audit.audit_deck(npptx, template, plan_path, src_manifest, wdir)
+        ablation.append({"check": "notes_missing", "detected": any(i["code"] == "notes_missing" for i in a4.get("issues", []))})
+    except Exception as e:
+        ablation.append({"check": "ablation_setup", "detected": False, "note": str(e)})
     rep = {
         "schema_version": "pgdeck-benchmark/1.0",
         "generated_at": now_iso(),
@@ -192,6 +242,7 @@ def run_benchmark(work_dir: str, quick: bool = False) -> dict:
         "plan": plan_path,
         "baseline": base_m,
         "pgdeck": pg_m,
+        "ablation": ablation,
         "delta": {
             "audit_fails_reduction": (base_m["audit_counts"].get("fail", 0) or 0) - (pg_m["audit_counts"].get("fail", 0) or 0),
             "audit_warns_reduction": (base_m["audit_counts"].get("warn", 0) or 0) - (pg_m["audit_counts"].get("warn", 0) or 0),
@@ -213,7 +264,9 @@ def run_benchmark(work_dir: str, quick: bool = False) -> dict:
         md.append(f"| {k} | {base_m.get(k)} | {pg_m.get(k)} |")
     md += ["", "**Audit counts (baseline):** " + str(base_m.get("audit_counts")) + "  ",
            "**Audit counts (pgdeck):** " + str(pg_m.get("audit_counts")) + "  ",
-           "**Delta:** " + str(rep["delta"]), ""]
+           "**Delta:** " + str(rep["delta"]) + "  ",
+           "**Ablation (one injected fault at a time):** " + "; ".join(
+               f"{x.get('check')}={'detected' if x.get('detected') else 'MISSED'}" for x in ablation), ""]
     with open(os.path.join(work, "benchmark.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(md) + "\n")
     rep["report_json"] = os.path.join(work, "benchmark.json")

@@ -1,6 +1,6 @@
 # Academic Slide Template Adapter (pgdeck)
 
-Version **1.2.0** · Skill name `academic-slide-template-adapter`
+Version **1.3.0** · Skill name `academic-slide-template-adapter`
 
 A self-contained, text-only Skill + Python toolkit for turning a paper or research material into an editable, template-faithful academic presentation, with page-level evidence traceability, speaker notes, layout/fit auditing and rendered PDF/PNG verification.
 
@@ -15,7 +15,7 @@ GITHUB_URL.txt                   public repository link (first line) + entry fil
 SKILL.md                         agent-facing operating manual (YAML frontmatter + workflow)
 SUBMISSION.md                    good task / good work / good effect summary
 README.md                        this file
-CHANGELOG.md                     version history (1.2.0 / 1.1.0 / 1.0.0)
+CHANGELOG.md                     version history (1.3.0 / 1.2.0 / 1.1.0 / 1.0.0)
 CONTRIBUTING.md                  development setup, package rules, PR checklist
 LICENSE.txt                      MIT license
 requirements.txt                 Python dependencies + optional extras
@@ -29,9 +29,11 @@ references/
   interface-example.md           minimal, explicitly synthetic interface example
   error-codes.md                 unified ERROR_CODES, exit status, env vars, recovery
 docs/
-  design.md                      architecture, module map, design decisions, efficiency
+  design.md                      architecture, module map, design decisions, efficiency, ablation
   related-work.md                positioning vs common slide approaches (no benchmark claims)
   template-authoring.md          how to prepare a template that passes template-lint
+  renderer-compatibility.md      renderer discovery, PDF verification levels, real-renderer calibration
+  security-and-ci.md             data handling, macro safety, package rules, CI workflow
 templates/
   deck_plan.schema.json          JSON Schema (draft-07) for deck_plan.json
   example_plan.json              illustrative 3-slide skeleton (synthetic)
@@ -62,7 +64,7 @@ scripts/
   pgdeck/selftest.py             synthetic end-to-end (`--full` extended) self-test
 ```
 
-All files are UTF-8 text (46 files): Markdown documents, text files, JSON schemas/templates and Python modules. No binaries, no third-party templates, no prepared answers. A copy-paste CI workflow definition (verify-skill + doctor + selftest) is included in `CONTRIBUTING.md`.
+All files are UTF-8 text (48 files): Markdown documents, text files, JSON schemas/templates and Python modules. No binaries, no third-party templates, no prepared answers. A copy-paste CI workflow definition (verify-skill + doctor + selftest) is included in `CONTRIBUTING.md` and `docs/security-and-ci.md`.
 
 ## Requirements
 
@@ -118,23 +120,36 @@ $PY $SKILL_DIR/scripts/deckctl.py verify-output /app/output --case /input/case.j
 - **Robust contracts and verification**: Chinese/English aliases, nested list-of-dicts, `/app/output/...` absolute paths, typed placeholders (`<int>/<list>/<bool>`), literal preservation, `output_manifest.json` sha256, `verify-output --strict`.
 - **Deeper audit**: `chart_data_mismatch`, content-quality warnings (`plan_is_draft`, `draft_placeholder_left`, `narrative_*`, `title_too_long`, `bullet_density_high`, `bullet_too_long`, `notes_too_short`, `notes_draft_placeholder`, `language_mismatch`, `timing_*`), audit/build font-metric consistency, quote checks marked unchecked when no source text exists.
 - **Reliability and diagnostics**: unified `ERROR_CODES` + `hint` in JSON errors, `work/error_report.json` on unexpected failure, `--quiet`, renderer discovery from `environment/resources.yaml`, `render_report` records renderer source/command/helper tools, PDF edge-clipping checks via `pdftotext -bbox` where available.
-- **Verification assets**: `selftest --full` (28 checks), synthetic `benchmark` (`benchmark.json/.md`, explicitly not a platform score), JSON Schemas for result/audit/render/starting_deck/contract_fill, contract and source/case examples, `docs/design.md`, `docs/related-work.md`, `docs/template-authoring.md`, `references/error-codes.md`.
+- **Verification assets**: `selftest --full` (33 checks in v1.3), synthetic `benchmark` (`benchmark.json/.md`, explicitly not a platform score), JSON Schemas for result/audit/render/starting_deck/contract_fill, contract and source/case examples, `docs/design.md`, `docs/related-work.md`, `docs/template-authoring.md`, `docs/renderer-compatibility.md`, `docs/security-and-ci.md`, `references/error-codes.md`.
+
+### v1.3 additions
+
+- **Renderer diagnostics and visual checks**: `render` issues now have `info`/`warn`/`fail` levels; Type3/mock font notices and mock-only missing-image notices are `info` (not counted in status), real non-embedded fonts remain warnings. Preview statistics (`preview_ink_ratio`, `preview_bbox`, `preview_border_ink`) detect blank/dark-border previews; `render_report.summary.visual_checks` records them; failed renderers report `failed` + `pdf_export_failed` (selftest checked).
+- **CJK typography**: basic kinsoku in `textfit._tokenize`/`wrap_text` keeps closing punctuation (`，。！？、；：）》」』】`) off line starts and opening punctuation off line ends; mixed CJK/Latin width still measured per token. Basic CJK numerals (`八页`, `五分钟`, `二十页`) are parsed by `parse_task_constraints`.
+- **Starting-deck object fallback**: `extract-deck --render` now crops each complex shape (group/SmartArt/OLE/custom geometry) from the rendered page into `assets/complex_sNN_k.png`, stores `fallback_image` on the shape and `complex_fallbacks` in `starting_deck.json`, instead of only offering a whole-page image.
+- **Source extraction**: OCR records mean confidence, low-confidence pages and actual language packs in `ocr_pages`; XLSX reader fills merged ranges (openpyxl) and handles `inlineStr`/shared strings in raw XML; DOCX raw-XML fallback preserves headings and table rows (`w` tables); CSV/TSV tries UTF-8, GB18030, Big5 and Latin-1 before replacement.
+- **Multi-figure geometry**: grids use the picture placeholder's inherited geometry when the layout provides one (logged as `geometry_source: picture_placeholder`), falling back to the content rectangle only when no usable picture placeholder exists.
+- **Contract/output**: extension-driven mapping for novel keys (`<presentation.pptx>`, `<audit.json>`, `<executive_summary>`, `<list>`), additional Chinese aliases, `result.executive_summary`, `primary_limitations`, `status_rationale`, result schema `pgdeck-result/1.3`, render `pgdeck-render/1.3`, audit `pgdeck-audit/1.3`; `pipeline` reports per-stage `timings_s`.
+- **Plan schema/example**: plan schema accepts versions 1.0–1.3, `schema_version` 1.2 in draft/extract examples; title threshold unified at 8 pt in `inplace` and `audit`; audit numeric normalization adds `.5`/`0.5`, trailing-zero and Unicode-minus variants; quote normalization dehyphenates line breaks and soft hyphens.
+- **Benchmark/ablation**: `benchmark` includes a synthetic one-fault-at-a-time ablation (`image_distorted`, `chart_data_mismatch`, `plan_is_draft`, `notes_missing`) in `benchmark.json/.md`; still explicitly not a platform score.
+- **Tests**: `selftest --full` now 33 checks (adds CJK kinsoku, Chinese numeral constraints, extension/executive-summary contract, failed-renderer status, preview visual statistics).
 
 ## Local validation performed (synthetic, illustrative)
 
 All fixtures are synthetic and generated by `scripts/pgdeck/selftest.py` or kept outside the package; results are local self-test measurements, not benchmark scores.
 
-**Built-in `selftest` — 20/20 checks passed in ~2.7 s; `selftest --full` — 28/28 checks passed in ~3.8 s** (Windows 11, Python 3.12, `python-pptx` 1.0.2, matplotlib mock renderer, pypdf 6.1.3; no real office renderer, no PyMuPDF):
+**Built-in `selftest` — 20/20 checks passed; `selftest --full` — 33/33 checks passed (~5.5 s on v1.3)** (Windows 11, Python 3.12, `python-pptx` 1.0.2, matplotlib mock renderer, pypdf 6.1.3; no real office renderer, no PyMuPDF):
 
 - Synthetic 16:9 template (11 layouts) + 2-page source with `<!-- page: N -->` markers + figures + 6-slide plan (cover / claim / figure / table / chart / two-column) + nested dict and list `output_contract` cases + fault-injection deck.
 - `validate-plan` accepts the good plan and rejects a broken plan (3+ errors: target mismatch, missing figure, wrong layout, bad table row); build produced 6 slides, 12 placeholder-linked fills, **2 placeholder-linked exhibits** (table + chart with `<p:ph>` on `p:graphicFrame`), 1 logged fallback (contain figure with reserved caption band), 0 overflow.
 - Audit: **0 fail / 0 warn**, 6/6 evidence anchors verified, page-scoped checks active (2 pages parsed), 10 numeric tokens matched on cited pages, table/chart placeholder counts 1/1.
-- Mock render: valid `%PDF`, 6 pages, 6 PNG previews, status `warn` (pypdf reports non-embedded fonts and the mock does not draw images; `mock_preview: true` downgrades image missing to a warning), text coverage 1.0. No real PPTX→PDF renderer was available; these are synthetic preview checks, not a visual quality claim.
+- Mock render: valid `%PDF`, 6 pages, 6 PNG previews, status `ok` in v1.3 (Type3/mock font notices and mock-only missing images are `info` diagnostics; preview ink/bbox stats recorded), text coverage 1.0. No real PPTX→PDF renderer was available; these are synthetic preview checks, not a visual quality claim.
 - Nested contract: 7 placeholders filled across top level and nested `artifacts`/`checks`, 0 unresolved; `verify-output` passed; list-type contract passed.
 - Fault injection (7 pt body text, missing font, title-size outlier, squeezed table rows, distorted picture, missing notes) detected by audit; `inplace` applied 15 changes (font fallback, grow/shrink text, `normalize_title_size` 1, `resize_table_rows` 1, picture aspect) and the fixed deck audited 0 fail; overlap fixture produced `shape_overlap`.
 - Re-run on an 8-slide Chinese/English synthetic deck (metrics cards, table, figure, charts, two-column, document-wide source without page markers): 16 placeholder-linked fills + 1 placeholder-linked exhibit, 1 logged fallback, audit `pass` (0 fail / 0 warn), 8/8 anchors, 20/20 numeric tokens verified document-wide, status `success`, `verify-output` ok, 11 contract fields filled / 0 unresolved, full `pipeline` in ~2.5 s wall.
 - v1.2 extended checks (`selftest --full`): template-lint, draft-plan validation, multi-figure grid (2 placements), unrenderable SVG graceful skip, forced chart failure → `chart_fallback` matplotlib PNG, `chart_data_mismatch` detection, Chinese/nested/absolute `/app/output` contract with `<int>` coercion and literal preservation, non-ASCII output path, and Python 3.9 syntax parse of all modules.
-- Additional local v1.2 probes: resource-YAML custom renderer command executed and produced 8-page PDF + 8 previews; OCR fallback (tesseract `eng`) extracted text from a scanned PDF and recorded `ocr_pages`; CSV and XLSX extraction produced table rows; Poppler-only caption crops produced `crop_p02_figure1.png` / `crop_p02_table1.png`.
+- v1.3 extended checks (`selftest --full`, 33 checks): CJK kinsoku wrapping, Chinese numeral constraints (`八页`/`五分钟`), extension-driven contract inference + executive summary, failed renderer status (`failed`/`pdf_export_failed`), preview visual statistics.
+- Additional local v1.2/v1.3 probes: resource-YAML custom renderer command executed and produced 8-page PDF + 8 previews; OCR fallback (tesseract `eng`) extracted text from a scanned PDF and recorded `ocr_pages`; CSV and XLSX extraction produced table rows; Poppler-only caption crops produced `crop_p02_figure1.png` / `crop_p02_table1.png`; per-object complex-shape crops tested in the synthetic deck extraction path.
 - `benchmark` (synthetic, local): naive baseline vs pgdeck on 6 slides — see `benchmark` output; not a platform score.
 
 Environment limits of that run: no real PPTX→PDF renderer (render verified with a synthetic matplotlib PDF/PNG stand-in through the same code path); pypdf is installed and exercised; PyMuPDF, openpyxl and pdfplumber are absent and their fallbacks were exercised. The evaluation runtime supplies the real `office-renderer` and PDF tools.
@@ -143,12 +158,12 @@ Environment limits of that run: no real PPTX→PDF renderer (render verified wit
 
 - Original implementation written for this task; no code copied from third-party Skills. `python-pptx` (MIT), `lxml` (BSD-3), `Pillow` (MIT-CMU) are used as libraries and not bundled. MIT license in `LICENSE.txt`; contribution rules in `CONTRIBUTING.md`.
 - No template files, logos, or real paper data are included; the package is text-only and contains no credentials.
-- Version 1.2.0; see `CHANGELOG.md`. To maintain: keep `SKILL.md` workflow and `references/` consistent with `deckctl.py` subcommands; run `selftest --full`, `benchmark` and `verify-skill` after changes (`scripts/pgdeck/*` are plain Python with clear module boundaries: ooxml / textfit / plan / extract / build / audit / render / finalize / draft / bench / selftest). `CONTRIBUTING.md` contains a GitHub Actions workflow you can drop into `.github/workflows/selftest.yml` to run the same checks.
+- Version 1.3.0; see `CHANGELOG.md`. To maintain: keep `SKILL.md` workflow and `references/` consistent with `deckctl.py` subcommands; run `selftest --full`, `benchmark` and `verify-skill` after changes (`scripts/pgdeck/*` are plain Python with clear module boundaries: ooxml / textfit / plan / extract / build / audit / render / finalize / draft / bench / selftest). `CONTRIBUTING.md` and `docs/security-and-ci.md` contain a GitHub Actions workflow you can drop into `.github/workflows/selftest.yml` to run the same checks.
 - Compatibility: Python 3.9+ syntax (checked by `selftest --full`), tested on Windows with paths containing spaces/Unicode and `.potx` templates; Linux evaluation container compatible.
 
 ## Known limits
 
-- Complex vector diagrams/groups/SmartArt/OLE in starting decks are not recreated natively: the extractor flags them (`complex_shapes`), can render page images (`extract-deck --render`) for a documented fallback, or `inplace` can preserve them when the deck already uses the target template.
+- Complex vector diagrams/groups/SmartArt/OLE in starting decks are not recreated natively: the extractor flags them (`complex_shapes`) and, with `--render`, crops per-object fallback images (`complex_fallbacks`/`fallback_image`), or `inplace` can preserve them when the deck already uses the target template. Real-renderer verification still needs calibration in the evaluation container (see `docs/renderer-compatibility.md`).
 - Caption-guided page crops work with PyMuPDF when installed, or with Poppler `pdftotext -bbox-layout` + `pdftoppm` + Pillow (no PyMuPDF required); without either, extraction degrades to text-only with warnings. pypdf fallback for fonts/images is best-effort.
 - Vector figures (SVG/EMF/WMF) require an external converter; without one they are skipped with `figure_skipped` rather than embedded. `.potm` working copies are converted to `.pptx`; macros are not executed/preserved.
 - OCR depends on tesseract and its language packs; the local probe had only `eng`, so `chi_sim` was not tested locally.

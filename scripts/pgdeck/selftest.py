@@ -15,7 +15,7 @@ import sys
 import time
 from typing import Any
 
-from . import audit, build, finalize, ooxml, plan as plan_mod, render as render_mod, textfit
+from . import audit, build, draft, finalize, ooxml, plan as plan_mod, render as render_mod, textfit
 from .util import ensure_dir, now_iso, read_json, write_json
 
 MOCK_RENDERER = r'''
@@ -621,6 +621,59 @@ def run_selftest(work_dir: str, keep: bool = False, quick: bool = False, full: b
             check("scripts parse with Python 3.9 syntax", not bad, str(bad))
         except Exception as e:
             check("scripts parse with Python 3.9 syntax", False, str(e))
+        try:
+            # CJK kinsoku: closing punctuation must not start a wrapped line
+            lines = textfit.wrap_text("模板化演示，测试句子。第二句话！", 72.0, 18.0)
+            bad_start = [ln for ln in lines if ln[:1] in "，。！？、；：）》」』】"]
+            check("CJK kinsoku wrapping avoids line-leading punctuation", not bad_start and len(lines) >= 2,
+                  f"lines={lines}")
+        except Exception as e:
+            check("CJK kinsoku wrapping avoids line-leading punctuation", False, str(e))
+        try:
+            # Chinese numeral constraints + audience parsing
+            ctx = draft.parse_task_constraints(None, "请制作一份共八页、五分钟的组会汇报，受众：实验室组会。")
+            check("Chinese numeral task constraints parsed",
+                  ctx.get("slide_count_target") == 8 and ctx.get("duration_min") == 5.0
+                  and ctx.get("audience") == "实验室组会",
+                  f"slide_count={ctx.get('slide_count_target')} duration={ctx.get('duration_min')} audience={ctx.get('audience')}")
+        except Exception as e:
+            check("Chinese numeral task constraints parsed", False, str(e))
+        try:
+            # extension-driven contract inference + executive summary fields
+            ecase = os.path.join(fw, "case_ext.json")
+            write_json(ecase, {"case_id": "synthetic-ext-001", "output_contract": {
+                "自定义演示": "<presentation.pptx>", "报告文件": "<audit.json>",
+                "执行摘要": "<executive_summary>", "主要限制": "<list>"}})
+            eo = os.path.join(fw, "out_ext")
+            eres = finalize.finalize(ecase, plan_path, pptx, os.path.join(wdir, "deck.pdf") if os.path.exists(os.path.join(wdir, "deck.pdf")) else None,
+                                     os.path.join(wdir, "previews") if os.path.isdir(os.path.join(wdir, "previews")) else None, wdir, eo)
+            check("extension-based contract inference + executive summary",
+                  eres.get("schema_version") == "pgdeck-result/1.3"
+                  and eres.get("自定义演示") == eres.get("pptx")
+                  and str(eres.get("报告文件", "")).endswith("audit_report.json")
+                  and isinstance(eres.get("执行摘要"), dict)
+                  and isinstance(eres.get("主要限制"), list)
+                  and not (eres.get("contract_fill") or {}).get("unresolved"),
+                  f"fill={(eres.get('contract_fill') or {}).get('unresolved')} pptx_field={eres.get('自定义演示')!r}")
+        except Exception as e:
+            check("extension-based contract inference + executive summary", False, str(e))
+        try:
+            # failed renderer path is reported as failed (not unavailable) with a structured issue
+            bad = render_mod.render_deck(pptx, os.path.join(fw, "bad.pdf"), os.path.join(fw, "bad_prev"), fw,
+                                         renderer_cmd=f'"{sys.executable}" -c "import sys; sys.exit(7)" {{in}} {{out}}')
+            check("failed renderer reports failed status",
+                  bad.get("status") == "failed" and any(i.get("code") == "pdf_export_failed" for i in bad.get("issues", [])),
+                  f"status={bad.get('status')} issues={[i.get('code') for i in bad.get('issues', [])]}")
+        except Exception as e:
+            check("failed renderer reports failed status", False, str(e))
+        try:
+            # preview statistics fields present from the mock render (when matplotlib available)
+            stats = [s for s in (r_rep or {}).get("slides", []) if "preview_ink_ratio" in s]
+            check("preview visual statistics recorded",
+                  (r_rep or {}).get("summary", {}).get("visual_checks", {}).get("preview_stats") is True and bool(stats),
+                  f"stats={stats[:1]}")
+        except Exception as e:
+            check("preview visual statistics recorded", False, str(e))
 
     rep = {
         "ok": all(c["ok"] for c in checks),

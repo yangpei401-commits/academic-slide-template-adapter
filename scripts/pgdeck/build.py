@@ -1561,6 +1561,19 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
 
         # --- multi-figure grid ---
         if multi_figures and len(multi_figures) > 1 and not exhibit_placed:
+            grid_rect = content
+            grid_source = "content_rect"
+            # Prefer geometry inherited from a picture placeholder when the layout provides one;
+            # the grid itself cannot keep one p:ph per picture, but its position/insets stay layout-faithful.
+            try:
+                if groups.get("picture"):
+                    psh = groups["picture"][0]["shape"]
+                    pr = {"left": int(psh.left), "top": int(psh.top), "width": int(psh.width), "height": int(psh.height)}
+                    if pr["width"] > int(1.0 * 914400) and pr["height"] > int(0.8 * 914400):
+                        grid_rect = pr
+                        grid_source = "picture_placeholder"
+            except Exception:
+                grid_rect, grid_source = content, "content_rect"
             for grp in ("body", "picture"):
                 for brec in groups.get(grp, []):
                     try:
@@ -1568,11 +1581,13 @@ def build_deck(plan_path: str, template_path: str, out_path: str, work_dir: str,
                     except Exception:
                         pass
                 groups[grp] = []
-            placements, ginfo = _add_figure_grid(slide, content, multi_figures, sp.get("figure_grid") or sp.get("figures_layout"),
+            placements, ginfo = _add_figure_grid(slide, grid_rect, multi_figures, sp.get("figure_grid") or sp.get("figures_layout"),
                                                  plan_path, theme, latin_path, ea_path)
-            rec["fills"]["figures"] = {"grid": ginfo, "placements": placements}
+            ginfo["geometry_source"] = grid_source
+            rec["fills"]["figures"] = {"grid": ginfo, "placements": placements, "geometry_source": grid_source}
             add_change("multi_figure_grid", ginfo)
-            add_change("placeholder_fallback", {"role": "figures", "reason": "multi-figure grid uses the content rectangle"})
+            if grid_source != "picture_placeholder":
+                add_change("placeholder_fallback", {"role": "figures", "reason": "multi-figure grid uses the content rectangle (no picture placeholder geometry)"})
             # slide-level caption if explicitly provided
             if sp.get("caption"):
                 cap_text = _caption_text(sp.get("caption"), sp.get("source_ref"))
@@ -2513,7 +2528,8 @@ def inplace_fix(deck_path: str, out_path: str, template_path: str | None, plan_p
                 srec["changes"].append({"kind": "set_notes", "chars": len(notes_text)})
         changes += [{"slide": si, **c} for c in srec["changes"]]
         report_slides.append(srec)
-    # 6b) title size consistency across slides sharing the same layout (outliers > 6pt pulled to the mode)
+    # 6b) title size consistency across slides sharing the same layout (outliers > 8pt pulled to the mode;
+    # matches audit.py title_size_outliers so in-place fixes and audit agree)
     if len(title_records) >= 2:
         by_layout = {}
         for tr in title_records:
@@ -2524,7 +2540,7 @@ def inplace_fix(deck_path: str, out_path: str, template_path: str | None, plan_p
             sizes = [round(r["size"]) for r in recs]
             mode = max(set(sizes), key=sizes.count)
             for tr in recs:
-                if abs(tr["size"] - mode) <= 6:
+                if abs(tr["size"] - mode) <= 8:
                     continue
                 tf = tr["shape"].text_frame
                 paras = []
